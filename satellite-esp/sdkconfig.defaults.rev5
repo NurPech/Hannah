@@ -73,3 +73,7 @@ CONFIG_HANNAH_SENDSPIN_MIN_INTERNAL_FREE=36864
 # Echo-Canceller (Refs #226): Speex-MDF aus AudioLib, damit das Wake Word auch
 # erkannt wird, während der Satellit selbst spricht (Filterlänge 256 Taps = Standard)
 CONFIG_HANNAH_AEC=y
+
+# CPU-Takt 240 MHz (Refs #562): keine defaults-Datei setzte ihn, der ESP-IDF-Standard sind 160 MHz. Mit 240 MHz braucht die
+# Mikrofon-Schleife ~4,2 statt ~6,0 ms je 10-ms-Frame, die Wake-Word-Inferenz ~4,7 statt ~6,3 ms (gemessen auf zwei Rev5).
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

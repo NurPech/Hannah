@@ -4,6 +4,13 @@
     ## **WORK IN PROGRESS**
 -->
 
+
+## 0.107.3 (2026-11-28)
+### Satellite Firmware
+
+* Changed: Rev. 5 satellites now run their CPU at 240 MHz instead of 160 MHz. No setting ever asked for it, so they ran at the default of the development framework although the chip can do more. The microphone processing now needs about 4.2 ms instead of 6.0 ms of each 10 ms, and the wake word detection about 4.7 ms instead of 6.3 ms, which leaves room for more audio processing. The satellite draws a little more power and runs slightly warmer (Refs #562)
+* Changed: the default wake word threshold is now 0.95 instead of 0.75, which means fewer false triggers (for example by dialogue from a TV). Satellites that already have a threshold saved keep it, only freshly flashed satellites and satellites with reset settings get the new default (Refs #557)
+
 ## 0.107.2 (2026-11-27)
 ### Satellite Firmware
 

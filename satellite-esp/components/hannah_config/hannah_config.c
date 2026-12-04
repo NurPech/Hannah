@@ -53,7 +53,7 @@ void hannah_config_init(void)
 #ifdef CONFIG_HANNAH_WAKEWORD_THRESHOLD
         s_cfg.wakeword_threshold = CONFIG_HANNAH_WAKEWORD_THRESHOLD;
 #else
-        s_cfg.wakeword_threshold = 75;
+        s_cfg.wakeword_threshold = 95;
 #endif
         s_cfg.vad_silence_ms = CONFIG_HANNAH_VAD_SILENCE_MS;
 #ifdef CONFIG_HANNAH_TDM_DOWNMIX_GAIN

@@ -9,12 +9,12 @@ menu "Hannah Wake Word"
 
     config HANNAH_WAKEWORD_THRESHOLD
         int "Erkennungsschwelle (0–100)"
-        default 75
+        default 95
         range 0 100
         depends on HANNAH_WAKEWORD_ENABLED
         help
             Confidence-Schwelle für die Wake-Word-Erkennung (Prozent).
-            75 (~0.75) ist ein guter Startwert.
+            95 (~0.95) ist ein guter Startwert.
 
     config HANNAH_VAD_SILENCE_MS
         int "Stille-Timeout nach Erkennung (ms)"
