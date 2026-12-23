@@ -402,11 +402,18 @@ static void heartbeat_task(void *arg)
          * des MQTT-Tasks, und der hält ihn während eines ganzen Connect-
          * Versuchs (bis zu 2x network_timeout_ms = 20 s) — länger als die 5 s
          * Reserve des TWDT hier, der Task-Watchdog löste aus (#449). */
-        ESP_LOGI(TAG, "Heap: frei=%lu min_je=%lu intern=%lu outbox=%d",
+        /* intern8=/dma=/blk8= (#563): intern= zählt auch den 32-KB-Pool (SPIRAM_MALLOC_RESERVE_INTERNAL), der nur für
+         * DMA-Allokationen taugt. intern8= ist das, was eine normale interne Allokation (MALLOC_CAP_INTERNAL|8BIT, zum
+         * Beispiel der AEC-Zustand) tatsächlich bekommen kann, dma= das DMA-fähige interne Freiheap, blk8= der größte
+         * zusammenhängende Block dafür. Die Felder stehen am Ende, die bisherigen bleiben unverändert. */
+        ESP_LOGI(TAG, "Heap: frei=%lu min_je=%lu intern=%lu outbox=%d intern8=%lu dma=%lu blk8=%lu",
                  (unsigned long)esp_get_free_heap_size(),
                  (unsigned long)esp_get_minimum_free_heap_size(),
                  (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                 s_mqtt_outbox_size);
+                 s_mqtt_outbox_size,
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+                 (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
 #if CONFIG_HANNAH_TASK_STACK_REPORT
         int64_t uptime_s = esp_timer_get_time() / 1000000;

@@ -5,6 +5,37 @@
 -->
 
 
+## 0.108.0 (2026-12-23)
+### Satellite Firmware
+
+* Changed: after the wake word or a button press the LED ring goes straight to the blue running light. The short flash in the wake colour before it is removed: behind the Proxy it was usually gone after about 10 ms and could not be seen. The pulsing blue ring while Hannah is processing is unchanged (Refs #570)
+* Fixed: a sound or file that a satellite had downloaded from the asset server stayed on the satellite for ever, even after it was deleted on the server or the satellite lost access to it. This included the wake word model that replaces the built-in one: deleting it on the server did not bring the built-in model back. The satellite now removes such a file at the next check of the asset server and uses the built-in wake word model again from the next start on. Nothing is removed when the answer of the asset server is not valid, and nothing is removed while Core reports no relevant files at all, so a server or network problem cannot empty the cache. This applies to the clean-up of files that are no longer needed as well.
+* Changed: the task that checks for firmware updates now keeps its stack in the external memory (PSRAM) instead of the internal memory, which gives a satellite about 8 KB more free internal memory. The values it needs from flash (saved revision, rolled-back version, pending crash dump) are read once at start-up, because a task with its stack in external memory must not access flash. The update check itself works as before. This is the first step to free room in the internal memory for the echo filter (Refs #563)
+* Changed: the microphone task of a Rev. 5 satellite now keeps its stack in the external memory (PSRAM) as well, which frees about 8 KB more internal memory. The task does not access flash, which a task with its stack in external memory must not do. If the memory cannot be allocated there, it runs with an internal stack as before. The processing time of one microphone loop (4.1 ms of 10 ms before) is not expected to change much, the first measurement on a satellite follows (Refs #563)
+* Changed: the two tasks of the Bluetooth scanner (the one that sends the results and the Bluetooth host task itself) now keep their stacks in the external memory (PSRAM), which frees about 7.5 KB more internal memory on a satellite with the scanner on. Neither of them accesses flash, which a task with its stack in external memory must not do (the key store of the Bluetooth stack is not set up, so nothing is saved there). If the memory cannot be allocated there, they run with an internal stack as before. The Bluetooth host task also runs with a lower priority than the microphone task now (4 instead of 21): at the old priority every received advertisement interrupted the microphone loop, and with the stack in external memory that made the loop run over its 10 ms budget in nearly every 2 second window. The scanner works as before, its results can arrive a few milliseconds later (Refs #563)
+* Added: the satellite now writes the free internal memory to its log after each step of the Bluetooth start, and the periodic memory line has three more values at its end: the internal memory a normal allocation can get, the DMA-capable internal memory, and the largest free block of the first. The Bluetooth start takes about 38 KB of internal memory on Rev. 5, and the 32 KB pool reserved for DMA is counted in the old free value although most allocations cannot use it, so this shows which part is responsible and how much room is really left (Refs #563)
+
+### Hannah Core
+
+* Added: each user can have an own end of night (`night_end` in the user management API, a time of day, empty by default = off). At that time "asleep" turns back into "home" and Bluetooth tags and ioBroker states count again, so that nobody stays asleep for good after "good night". The WebUI does not offer the field yet (Refs #575)
+* Changed: presence now works without the ioBroker residents adapter. The Hannah user holds it: "I'm leaving", "good night" and the trigger action are stored on the user, and "Welcome home", the arrived/departed events and the check whether anyone is at home before a satellite update follow the user, whatever reported the change (Bluetooth tag, ioBroker state, voice, residents). A linked user is still mirrored to residents. Hannah's own user, guests and pets no longer count as somebody at home (Refs #574)
+* Changed: a volume command spoken to a satellite ("louder", "quieter", a value in percent) is now acknowledged with the confirmation tone, at the new volume, instead of words. Some voices pronounced the single word unintelligibly. Sent as text ("quieter in the kitchen"), it is answered with "OK." (Refs #573)
+* Changed: the language model is now told, right next to the trust level of the speaker, not to talk about trust levels or about who may do what. Whether a model follows this cannot be guaranteed (Refs #572)
+* Fixed: when Hannah asks a question by voice (every spoken answer with a question in it, including the ones the language model asks, for example which device or room is meant, the alarm series or whether to read the pending messages), the satellite now listens for the answer once the question has been played. Before, the microphone stayed closed and the wake word had to be said again. A muted satellite stays closed. While messages are pending, this includes the question about them that Hannah adds to her answers (Refs #569)
+* Fixed: Hannah no longer stays silent when the language model returns an empty answer or one that holds only spaces or line breaks, she says the fallback sentence instead (Refs #571)
+
+### Hannah Proxy
+
+* Security: updated the Go libraries the Proxy is built with: `google.golang.org/grpc` (v1.85.0 → v1.86.0) and `golang.org/x/net` (v0.62.0 → v0.64.0, a security update), with `golang.org/x/sys` and `golang.org/x/text`
+
+### Telegram
+
+* Changed: the Telegram container image uses a newer Python base image (digest update, no change in behaviour)
+
+### VoiceID
+
+* Changed: the VoiceID container image uses a newer Python base image (digest update, no change in behaviour)
+
 ## 0.107.3 (2026-11-28)
 ### Satellite Firmware
 

@@ -15,7 +15,9 @@ extern "C" {
  * Ablauf:
  *   hannah_asset_init() — SPIFFS mounten, dann reaktiv warten: ein Sync-Durchlauf
  *                          (Manifest prüfen, fehlende/veraltete Assets herunterladen,
- *                          nicht mehr relevante Cache-Einträge löschen) läuft erst,
+ *                          nicht mehr relevante oder nicht mehr im Manifest stehende Cache-
+ *                          Einträge löschen — nur bei gültigem Manifest und nicht leerer
+ *                          Relevanzliste, #564) läuft erst,
  *                          wenn Core seine Relevanzliste über das retained MQTT-Topic
  *                          hannah/satellite/<device>/assets/relevant publiziert (#170)
  *                          — kein blindes "alles im Manifest laden" mehr und kein

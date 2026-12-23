@@ -310,8 +310,9 @@ static void clear_sha256(const char *asset_id)
 /* Kopiert die aktuelle Core-Relevanzliste (unter Mutex) plus die feste
  * Firmware-Ausnahmeliste in `out` (Duplikate übersprungen) und gibt die
  * Gesamtanzahl zurück. `out` muss mindestens MAX_RELEVANT_ASSETS + FIXED_ASSET_COUNT
- * Einträge fassen. */
-static int build_wanted_list(char out[][ASSET_ID_MAX])
+ * Einträge fassen. `core_count` bekommt die Anzahl der Einträge in Cores Relevanzliste
+ * (ohne die feste Ausnahmeliste): ist sie 0, darf der Sync nichts löschen (#564). */
+static int build_wanted_list(char out[][ASSET_ID_MAX], int *core_count)
 {
     int count = 0;
 
@@ -326,6 +327,7 @@ static int build_wanted_list(char out[][ASSET_ID_MAX])
     }
 
     xSemaphoreTake(s_relevant_mutex, portMAX_DELAY);
+    *core_count = s_relevant_count;
     for (int i = 0; i < s_relevant_count; i++) {
         bool dup = false;
         for (int j = 0; j < count; j++) {
@@ -338,6 +340,19 @@ static int build_wanted_list(char out[][ASSET_ID_MAX])
     }
     xSemaphoreGive(s_relevant_mutex);
     return count;
+}
+
+/* Entfernt ein einzelnes Asset aus dem Cache: die Datei und den sha256-Eintrag im NVS (ohne den
+ * Eintrag hielte sha256_matches() es später fälschlich für aktuell, siehe clear_sha256()).
+ * true, wenn die Datei da war und gelöscht wurde. */
+static bool remove_cached_asset(const char *asset_id)
+{
+    char path[72];
+    snprintf(path, sizeof(path), ASSET_MOUNT "/%.*s", ASSET_ID_MAX - 1, asset_id);
+
+    bool removed = (remove(path) == 0);
+    clear_sha256(asset_id);
+    return removed;
 }
 
 /* Entfernt alles aus dem SPIFFS-Cache, was weder in Cores Relevanzliste noch in
@@ -432,16 +447,31 @@ static void do_sync(void)
     }
 
     char wanted[MAX_RELEVANT_ASSETS + FIXED_ASSET_COUNT][ASSET_ID_MAX];
-    int  wanted_count = build_wanted_list(wanted);
+    int  core_count   = 0;
+    int  wanted_count = build_wanted_list(wanted, &core_count);
 
     cJSON *assets = cJSON_GetObjectItemCaseSensitive(root, "assets");
+
+    /* Gelöscht wird nur, wenn alles in Ordnung ist (#564): ein Manifest ohne gültige Asset-Liste
+     * und eine leere Relevanzliste von Core lösen nie eine Löschung aus, weder die von Assets, die
+     * nicht mehr im Manifest stehen, noch die Bereinigung des Caches. Fehlt dem Satelliten der
+     * Zugriff auf ein Asset (das Manifest ist nach Namespace und Token gefiltert), steht es nicht
+     * im Manifest und die Kopie im Cache verschwindet. */
+    const bool manifest_ok = cJSON_IsObject(assets);
+    const bool may_delete  = manifest_ok && core_count > 0;
     if (cJSON_IsObject(assets)) {
         for (int i = 0; i < wanted_count; i++) {
             const char  *id   = wanted[i];
             const cJSON *item = cJSON_GetObjectItemCaseSensitive(assets, id);
             const cJSON *jsha = cJSON_GetObjectItemCaseSensitive(item, "sha256");
             if (!cJSON_IsString(jsha)) {
-                ESP_LOGW(TAG, "Asset %s: nicht im Manifest.", id);
+                if (may_delete && remove_cached_asset(id)) {
+                    /* Das Wakeword-Modell wird nur beim Start geladen: der Wechsel zurück auf das
+                     * eingebaute Modell greift mit dem nächsten Neustart. */
+                    ESP_LOGI(TAG, "Asset %s: nicht mehr im Manifest — aus Cache entfernt (wirkt ab dem nächsten Start).", id);
+                } else {
+                    ESP_LOGW(TAG, "Asset %s: nicht im Manifest.", id);
+                }
                 continue;
             }
 
@@ -455,7 +485,12 @@ static void do_sync(void)
     }
     cJSON_Delete(root);
 
-    garbage_collect(wanted, wanted_count);
+    if (may_delete) {
+        garbage_collect(wanted, wanted_count);
+    } else {
+        ESP_LOGW(TAG, "Cache-Bereinigung übersprungen: %s.",
+                 manifest_ok ? "Cores Relevanzliste ist leer" : "das Manifest hat keine gültige Asset-Liste");
+    }
     ESP_LOGI(TAG, "Asset-Sync abgeschlossen (%d relevant).", wanted_count);
 }
 

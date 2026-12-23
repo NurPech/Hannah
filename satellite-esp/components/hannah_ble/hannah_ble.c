@@ -17,10 +17,12 @@
 #include <stdio.h>
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include "freertos/idf_additions.h"
 
 static const char *TAG = "ble";
 
@@ -30,6 +32,11 @@ static const char *TAG = "ble";
     #include "host/ble_hs.h"
     #include "host/ble_gap.h"
     #include "cJSON.h"
+
+    /* Kern des NimBLE-Host-Tasks, wie NIMBLE_CORE in nimble_port_freertos.c */
+    #define HANNAH_NIMBLE_CORE (CONFIG_BT_NIMBLE_PINNED_TO_CORE < portNUM_PROCESSORS ? CONFIG_BT_NIMBLE_PINNED_TO_CORE : tskNO_AFFINITY)
+    /* Priorität des Host-Tasks: unter mic_task und speaker_task (beide 5), siehe hannah_ble_init() */
+    #define HANNAH_NIMBLE_HOST_PRIO 4
 
     typedef struct {
         uint8_t  mac[6];
@@ -196,12 +203,27 @@ static const char *TAG = "ble";
     {
         nimble_port_run();
         nimble_port_freertos_deinit();
+        /* Der Task wird in hannah_ble_init() selbst angelegt, NimBLE kennt ihn dann nicht und löscht ihn nicht. Der
+         * Zweig ist im Betrieb nicht erreichbar (nimble_port_run() endet nur bei nimble_port_stop()), ein Task darf
+         * aber nicht einfach zurückkehren. */
+        vTaskDelete(NULL);
     }
 
     /* ── Öffentliche API ─────────────────────────────────────────────────────── */
 
+    /* Internes Freiheap nach einem Schritt des BLE-Starts (Refs #563): der BLE-Start nimmt auf Rev5 rund 38 KB internes
+     * RAM, main.c sieht davon nur die Summe. Der Host liegt im PSRAM (BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL), der Controller
+     * reserviert intern. Das Log erscheint beim Boot vor dem WLAN, also nur über /log/data direkt nach dem Start. */
+    static void ble_heap_mark(const char *after)
+    {
+        ESP_LOGI(TAG, "Heap intern nach %-16s frei=%u groesster Block=%u", after,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    }
+
     void hannah_ble_init(void)
     {
+        ble_heap_mark("ble start");
         s_mutex = xSemaphoreCreateMutex();
         s_report_queue = xQueueCreate(8, sizeof(ble_report_item_t));
 
@@ -210,13 +232,36 @@ static const char *TAG = "ble";
             ESP_LOGE(TAG, "nimble_port_init fehlgeschlagen: %d", ret);
             return;
         }
+        ble_heap_mark("nimble_port_init");
 
         ble_hs_cfg.sync_cb = ble_on_sync;
 
         hannah_net_set_ble_watchlist_callback(hannah_ble_set_watchlist_json);
 
-        xTaskCreate(ble_report_task, "ble_report", 3072, NULL, 3, NULL);
-        nimble_port_freertos_init(ble_host_task);
+        /* Beide Stacks im PSRAM (Refs #563), zusammen 7,5 KB internes RAM. Weder der Report-Task (Queue, snprintf, MQTT-
+         * Publish) noch der Host-Task (der Event-Handler macht nur Mutex, Vergleich und Queue) greifen auf Flash zu: ein
+         * Task mit PSRAM-Stack darf das nicht (assert() in cache_utils.c). NimBLE schreibt hier nichts: es gibt keinen
+         * Schlüsselspeicher (ble_hs_cfg.store_write_cb ist leer), "Failed to persist local IRK (rc=8)" im Boot-Log ist
+         * BLE_HS_ENOTSUP und harmlos. Schlägt die Anlage im PSRAM fehl, laufen sie wie bisher mit internem Stack. */
+        if (xTaskCreateWithCaps(ble_report_task, "ble_report", 3072, NULL, 3, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+            ESP_LOGW(TAG, "ble_report: Stack im PSRAM nicht möglich, nehme internen Stack.");
+            xTaskCreate(ble_report_task, "ble_report", 3072, NULL, 3, NULL);
+        }
+        ble_heap_mark("ble_report_task");
+        /* Wie esp_nimble_enable() (nimble_port_freertos.c): gleicher Name, gleicher Kern, gleiche Stackgröße, aber Stack im
+         * PSRAM und eine niedrigere Priorität. NimBLE startet den Host-Task mit configMAX_PRIORITIES - 4 (21), das ist über
+         * dem Mikrofon-Task (5) auf demselben Kern: jede empfangene Anzeige unterbrach die 10-ms-Mikrofonschleife (mit dem
+         * Stack im PSRAM bei 93 bis 100 % der 2-s-Fenster mindestens eine Iteration über 10 ms, bis 36 ms). Die Ortung
+         * braucht nur gelegentlich einen RSSI-Wert, der Controller puffert bis zu 100 Anzeigen
+         * (BT_CTRL_BLE_ADV_REPORT_FLOW_CTRL_NUM), also darf der Host in den Lücken der Mikrofonschleife laufen. Der
+         * Controller-Task (btController, 23) bleibt unverändert. */
+        if (xTaskCreatePinnedToCoreWithCaps(ble_host_task, "nimble_host", CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE, NULL,
+                                            HANNAH_NIMBLE_HOST_PRIO, NULL, HANNAH_NIMBLE_CORE, MALLOC_CAP_SPIRAM) != pdPASS) {
+            ESP_LOGW(TAG, "nimble_host: Stack im PSRAM nicht möglich, nehme internen Stack.");
+            xTaskCreatePinnedToCore(ble_host_task, "nimble_host", CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE, NULL,
+                                    HANNAH_NIMBLE_HOST_PRIO, NULL, HANNAH_NIMBLE_CORE);
+        }
+        ble_heap_mark("host task");
         ESP_LOGI(TAG, "BLE-Scanner initialisiert.");
 
     }

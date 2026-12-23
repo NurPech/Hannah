@@ -4,7 +4,7 @@
  * Jeder LED-State hat eine eigene Animation:
  *   BOOT   — weißes Lauflicht (einmal rum, dann IDLE)
  *   IDLE   — aus
- *   WAKE   — pulsierendes Blau
+ *   WAKE   — pulsierendes Blau (Hannah denkt)
  *   STREAM — rotierendes Blau (lauscht)
  *   SPEAK  — grüner Atemeffekt
  *   MUTE   — statisches Rot

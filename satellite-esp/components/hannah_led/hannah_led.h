@@ -5,7 +5,7 @@
 typedef enum {
     LED_STATE_BOOT,       /* Warmweiß, rotierend — Initialisierung */
     LED_STATE_IDLE,       /* Aus / sehr dunkel                     */
-    LED_STATE_WAKE,       /* Blau, pulsierend — Wake-Word erkannt  */
+    LED_STATE_WAKE,       /* Blau, pulsierend — Server verarbeitet  */
     LED_STATE_STREAM,     /* Blau, umlaufend — Audio wird gestreamt */
     LED_STATE_SPEAK,      /* Grün, pulsierend — TTS-Ausgabe        */
     LED_STATE_MUTE,       /* Rot, statisch — Mikrofon stummgeschaltet */

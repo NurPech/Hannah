@@ -20,8 +20,10 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <inttypes.h>
 #include "esp_ota_ops.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_app_desc.h"
 #include "esp_http_client.h"
@@ -35,6 +37,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/idf_additions.h"
 #include "cJSON.h"
 
 static const char *TAG = "ota";
@@ -46,6 +49,15 @@ static const char *TAG = "ota";
 #define NVS_KEY_REV     "revision"
 
 static int32_t s_pending_revision = -1;  /* Revision die gerade heruntergeladen wird */
+
+/* Werte, die ota_poll_task braucht und die Flash lesen (NVS, otadata, Coredump-Partition). Der Task läuft mit
+ * einem Stack im PSRAM, und jeder Flash-Zugriff aus so einem Task bricht per assert() ab (cache_utils.c). Deshalb
+ * werden sie einmal in hannah_ota_init() gelesen (interner Stack von app_main) und hier nur noch benutzt. Sie
+ * ändern sich im Lauf eines Boots nicht: die Revision wird nur nach einem erfolgreichen Update geschrieben, dem ein
+ * Neustart folgt; die ungültige Partition und das Coredump-Image ändern sich ebenfalls nur über einen Neustart. */
+static int32_t s_local_revision = 0;
+static char    s_invalid_version[32] = "";   /* Version der zuletzt als ungültig markierten Partition, "" = keine */
+static bool    s_coredump_pending = false;
 
 static int32_t nvs_read_revision(void)
 {
@@ -198,7 +210,7 @@ static void check_for_update(void)
     const cJSON *jrev = cJSON_GetObjectItemCaseSensitive(root, "revision");
     if (cJSON_IsNumber(jrev)) server_rev = (int32_t)jrev->valueint;
 
-    int32_t local_rev = nvs_read_revision();
+    int32_t local_rev = s_local_revision;
 
     ESP_LOGI(TAG, "Firmware: aktuell=%s rev=%"PRId32"  verfügbar=%s rev=%"PRId32,
              current, local_rev, latest, server_rev);
@@ -206,21 +218,16 @@ static void check_for_update(void)
     /* Nach einem Rollback: die zuletzt ungültige Partition enthält dieselbe Version
      * wie der Server → statt ota/pending wird ota/failed publiziert damit Hannah
      * keinen erneuten Update-Befehl schickt. */
-    const esp_partition_t *invalid = esp_ota_get_last_invalid_partition();
-    if (invalid) {
-        esp_app_desc_t invalid_desc;
-        if (esp_ota_get_partition_description(invalid, &invalid_desc) == ESP_OK &&
-            strcmp(invalid_desc.version, latest) == 0) {
-            char topic[96];
-            snprintf(topic, sizeof(topic), "hannah/satellite/%s/ota/failed", cfg->device_id);
-            char payload[128];
-            snprintf(payload, sizeof(payload),
-                     "{\"version\":\"%s\",\"reason\":\"rollback\"}", latest);
-            hannah_net_mqtt_publish(topic, payload, 1, 0);
-            ESP_LOGW(TAG, "OTA-Rollback erkannt — %s wurde als ungültig markiert. ota/failed publiziert.", latest);
-            cJSON_Delete(root);
-            return;
-        }
+    if (s_invalid_version[0] != '\0' && strcmp(s_invalid_version, latest) == 0) {
+        char topic[96];
+        snprintf(topic, sizeof(topic), "hannah/satellite/%s/ota/failed", cfg->device_id);
+        char payload[128];
+        snprintf(payload, sizeof(payload),
+                 "{\"version\":\"%s\",\"reason\":\"rollback\"}", latest);
+        hannah_net_mqtt_publish(topic, payload, 1, 0);
+        ESP_LOGW(TAG, "OTA-Rollback erkannt — %s wurde als ungültig markiert. ota/failed publiziert.", latest);
+        cJSON_Delete(root);
+        return;
     }
 
     int dev_channel = (cfg->ota_channel[0] != '\0' && strcmp(cfg->ota_channel, "stable") != 0);
@@ -365,7 +372,7 @@ static void ota_poll_task(void *arg)
          * vorliegt, kein unconditional pending:false bei jedem gesunden Boot
          * (Gegenstück dazu: POST /debug/coredump/clear setzt pending:false
          * explizit zurück, siehe hannah_webserver.c). */
-        if (esp_core_dump_image_check() == ESP_OK) {
+        if (s_coredump_pending) {
             char cd_topic[96];
             snprintf(cd_topic, sizeof(cd_topic), "hannah/satellite/%s/coredump_pending", cfg->device_id);
             hannah_net_mqtt_publish(cd_topic, "{\"pending\":true}", 1, 1);
@@ -387,9 +394,28 @@ void hannah_ota_init(void)
 {
     s_ota_sem = xSemaphoreCreateBinary();
     hannah_net_set_ota_ok_callback(on_ota_ok);
+
+    /* Flash-Werte für ota_poll_task jetzt lesen, solange wir auf dem internen Stack von app_main laufen
+     * (Begründung bei s_local_revision). */
+    s_local_revision = nvs_read_revision();
+    const esp_partition_t *invalid = esp_ota_get_last_invalid_partition();
+    if (invalid) {
+        esp_app_desc_t invalid_desc;
+        if (esp_ota_get_partition_description(invalid, &invalid_desc) == ESP_OK) {
+            strlcpy(s_invalid_version, invalid_desc.version, sizeof(s_invalid_version));
+        }
+    }
+    s_coredump_pending = (esp_core_dump_image_check() == ESP_OK);
+
     /* ota_poll 8192 statt 12288 (#472): gemessen 4,9 KB belegt (Versions-Check mit TLS).
-     * ota_update bleibt bei 8192, bis der Spitzenwert aus einem echten Update vorliegt (#470). */
-    xTaskCreate(ota_poll_task,   "ota_poll",   8192,  NULL, 3, NULL);
+     * Der Stack liegt im PSRAM (Refs #563): der Task macht keinen Flash-Zugriff mehr (siehe oben), das spart 8 KB
+     * internes RAM. Schlägt die Anlage fehl, läuft der Task mit internem Stack, der Check fällt nie still aus.
+     * ota_update bleibt intern (esp_https_ota schreibt Flash) und bei 8192, bis der Spitzenwert aus einem echten
+     * Update vorliegt (#470). */
+    if (xTaskCreateWithCaps(ota_poll_task, "ota_poll", 8192, NULL, 3, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGW(TAG, "ota_poll: Stack im PSRAM nicht möglich, nehme internen Stack.");
+        xTaskCreate(ota_poll_task, "ota_poll", 8192, NULL, 3, NULL);
+    }
     xTaskCreate(ota_update_task, "ota_update", 8192,  NULL, 5, NULL);
     ESP_LOGI(TAG, "OTA-Check aktiv (Erstprüfung in %ds, Intervall %ds).",
              OTA_STARTUP_DELAY_S, CONFIG_HANNAH_OTA_POLL_INTERVAL_S);

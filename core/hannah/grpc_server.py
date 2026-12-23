@@ -7,6 +7,7 @@ Runs in its own thread pool alongside the main event loop.
 import json
 import logging
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -735,6 +736,13 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
             context.set_code(grpc.StatusCode.NOT_FOUND)
             context.set_details("User nicht gefunden.")
             return pb.StatusResponse(ok=False, message="User nicht gefunden.")
+        if request.HasField("night_end"):
+            night_end = request.night_end.strip()
+            if night_end and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", night_end):
+                context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                context.set_details("night_end muss HH:MM oder leer sein.")
+                return pb.StatusResponse(ok=False, message="night_end muss HH:MM oder leer sein.")
+            user.night_end = night_end
         user.display_name = request.display_name.strip() or user.username
         user.email = request.email.strip() or user.email
         user.type = request.type or user.type
@@ -2671,6 +2679,7 @@ def _user_to_pb(u: User) -> pb.User:
         email=u.email or "",
         type=u.type or "",
         enabled_automations=list(u.enabled_automations),
+        night_end=u.night_end or "",
     )
 
 

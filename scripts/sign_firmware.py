@@ -11,6 +11,10 @@ and verify the signed image. The private key never leaves Vault.
 Environment (set by the CI job):
   VAULT_ADDR         base URL of Vault, required
   VAULT_ID_TOKEN     GitLab ID token (JWT) with the audience the Vault role is bound to, required
+                     unless VAULT_TOKEN is set
+  VAULT_TOKEN        local dev builds only: the client token of a logged-in Vault user whose policy may
+                     use transit/sign and read transit/keys of the key below. Skips the JWT login, the
+                     key still never leaves Vault.
   VAULT_AUTH_MOUNT   JWT auth mount, default "gitlab"
   VAULT_ROLE         JWT role, default "hannah-firmware-signer"
   VAULT_TRANSIT_KEY  Transit key, default "hannah-satellite-firmware"
@@ -62,7 +66,9 @@ def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     src, dst = sys.argv[1], sys.argv[2]
-    for name in ("VAULT_ADDR", "VAULT_ID_TOKEN"):
+    user_token = os.environ.get("VAULT_TOKEN")
+    required = ("VAULT_ADDR",) if user_token else ("VAULT_ADDR", "VAULT_ID_TOKEN")
+    for name in required:
         if not os.environ.get(name):
             fail(f"{name} is not set")
     mount = os.environ.get("VAULT_AUTH_MOUNT", "gitlab")
@@ -79,8 +85,11 @@ def main():
     if len(data) + SIGNATURE_BLOCK > APP_SLOT:
         fail(f"{src} plus the signature block does not fit the app slot ({APP_SLOT} bytes)")
 
-    login = vault("POST", f"auth/{mount}/login", {"role": role, "jwt": os.environ["VAULT_ID_TOKEN"]})
-    token = login["auth"]["client_token"]
+    if user_token:
+        token = user_token
+    else:
+        login = vault("POST", f"auth/{mount}/login", {"role": role, "jwt": os.environ["VAULT_ID_TOKEN"]})
+        token = login["auth"]["client_token"]
 
     signature = vault("POST", f"transit/sign/{key}/sha2-256", {
         "input": base64.b64encode(hashlib.sha256(data).digest()).decode(),

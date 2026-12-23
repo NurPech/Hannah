@@ -25,6 +25,20 @@
 .EXAMPLE
     # Build with another ESP-IDF checkout (default: the version the CI uses)
     .\scripts\upload-dev-firmware.ps1 -IdfPath C:\esp\v6.0.1\esp-idf
+
+.EXAMPLE
+    # Satellites accept only signed OTA images: build secure-padded, let Vault sign the hash with
+    # the token of a logged-in Vault user (the key never leaves Vault) and upload the signed image.
+    # Needs VAULT_ADDR and VAULT_TOKEN in the environment. -WakewordDebug turns the debug
+    # infrastructure on for this dev build (3-channel AEC capture, ERLE log).
+    .\scripts\upload-dev-firmware.ps1 -Rev rev5 -Sign -WakewordDebug
+
+.EXAMPLE
+    # -NoSendspin builds without the Sendspin music client (CONFIG_HANNAH_SENDSPIN_ENABLED=n). Sendspin loads
+    # core 0 (about 30 % of the 2 s windows of the mic loop have an iteration over 10 ms with it, 3 % without)
+    # and takes about 24 KB of internal RAM, so measurements are only comparable between builds that have it on
+    # in both or off in both. -WakewordDebug alone leaves Sendspin on.
+    .\scripts\upload-dev-firmware.ps1 -Rev rev5 -Sign -WakewordDebug -NoSendspin
 #>
 
 param(
@@ -32,6 +46,9 @@ param(
     [string]$Rev = "rev4",
     [string]$IdfPath = "C:\esp\v6.1\esp-idf",
     [switch]$NoBuild,
+    [switch]$Sign,
+    [switch]$WakewordDebug,
+    [switch]$NoSendspin,
     [switch]$List,
     [string]$Delete = "",
     [string]$Version = ""
@@ -110,18 +127,45 @@ if (-not $NoBuild) {
         Write-Error "No sdkconfig.defaults.$Rev found under satellite-esp/."; exit 1
     }
 
-    Write-Host "Building firmware ($Rev config)..." -ForegroundColor Cyan
+    # Defaults list. -Sign: secure overlay (signed-OTA verification, secure-padded image), the image is
+    # built unsigned and signed by Vault below, like in the CI. -WakewordDebug: debug infrastructure.
+    $Defaults = "sdkconfig.defaults;sdkconfig.defaults.$Rev"
+    if ($Sign) { $Defaults += ";sdkconfig.defaults.secure" }
+    $Defaults += ";sdkconfig.ci"
+    $Extra = @()
+    if ($Sign)          { $Extra += "CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n" }
+    if ($WakewordDebug) { $Extra += "CONFIG_HANNAH_WAKEWORD_DEBUG=y" }
+    if ($NoSendspin)    { $Extra += "CONFIG_HANNAH_SENDSPIN_ENABLED=n" }
+    if ($Extra.Count -gt 0) {
+        $DevOverlay = Join-Path ([IO.Path]::GetTempPath()) "hannah-dev-overlay.defaults"
+        Set-Content -Path $DevOverlay -Value $Extra -Encoding ascii
+        $Defaults += ";" + ($DevOverlay -replace '\\', '/')
+    }
+
+    Write-Host "Building firmware ($Rev config, defaults: $Defaults)..." -ForegroundColor Cyan
     Push-Location (Join-Path $RepoRoot "satellite-esp")
     try {
-        idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.$Rev;sdkconfig.ci" build
+        idf.py -DSDKCONFIG_DEFAULTS="$Defaults" build
         if ($LASTEXITCODE -ne 0) { Write-Error "idf.py build failed."; exit 1 }
     } finally {
         Pop-Location
     }
 }
 
+# Sign with Vault (same signature the CI makes, key stays in Vault)
+if ($Sign) {
+    if ($NoBuild) { Write-Error "-Sign needs the build step (ESP-IDF environment for espsecure); drop -NoBuild."; exit 1 }
+    if (-not $env:VAULT_ADDR)  { Write-Error "VAULT_ADDR is not set."; exit 1 }
+    if (-not $env:VAULT_TOKEN) { Write-Error "VAULT_TOKEN is not set (log in to Vault first)."; exit 1 }
+    $Unsigned = $BinPath
+    $BinPath  = Join-Path $RepoRoot "satellite-esp\build\hannah_satellite.signed.bin"
+    Write-Host "Signing with Vault..." -ForegroundColor Cyan
+    python (Join-Path $RepoRoot "scripts\sign_firmware.py") $Unsigned $BinPath
+    if ($LASTEXITCODE -ne 0) { Write-Error "Signing failed - not uploading an unsigned image."; exit 1 }
+}
+
 # Abort if working tree is dirty — dirty builds break OTA version matching
-$DirtyFiles = git -C $RepoRoot status --porcelain 2>$null
+$DirtyFiles = git -C $RepoRoot status --porcelain --untracked-files=no 2>$null
 if ($DirtyFiles) {
     if ($NoBuild) {
         Write-Warning "Working tree is dirty. If the binary was built before committing, it contains a -dirty version string that will cause an OTA update loop. Rebuild without -NoBuild to be safe."

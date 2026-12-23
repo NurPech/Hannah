@@ -113,7 +113,6 @@ static const char *TAG = "hannah_audio";
 
 /* Sampling-Mode "noise": Auto-Flush-Intervall (Dauerstrom-Aufnahme) */
 #define NOISE_AUTOFLUSH_FRAMES 5000  /* 5000 × 10ms = 50s */
-#define WAKE_LED_FRAMES        15    /* 15 × 10ms: so lange zeigt die LED nach Wake-Word/PTT WAKE, bevor sie auf STREAM wechselt (Refs #544) */
 
 /* Debug-WAV-Snapshot (#180): Ringpuffer-Länge + Halte-Schwelle für die
  * Vol+/Vol--Tastenkombi. Auslösung per GPIO-Poll im mic_task, ~10ms/Iteration
@@ -1287,7 +1286,6 @@ static void mic_task(void *arg)
     audio_state_t state           = AUDIO_STATE_IDLE;
     bool          was_ptt         = false;
 #if CONFIG_HANNAH_WAKEWORD_ENABLED
-    int           wake_led_frames = 0;  /* Rest der WAKE-LED-Anzeige in Frames, ohne den Task anzuhalten (Refs #544) */
     uint32_t      stream_id       = 0;  /* Nummer des Streams für den strm_task und die VAD-Zuordnung */
 #endif
     int           warmup_remaining = WARMUP_FRAMES;
@@ -1653,12 +1651,9 @@ static void mic_task(void *arg)
                     confidence >= hannah_config_get()->wakeword_threshold / 100.0f) {
                     bool  by_wakeword  = !(s_ptt_active && !was_ptt);
                     int vad_silence_frames = (int)(hannah_config_get()->vad_silence_ms / 10);
-                    /* WAKE ca. 150 ms anzeigen, ohne den Mikrofon-Task anzuhalten (Refs #544): ein vTaskDelay
-                     * an dieser Stelle ließ den I2S-RX-DMA überlaufen, die Mikrofon-Zeitachse sprang um etwa
-                     * 50 ms gegen die Lautsprecher-Referenz und die AEC fiel für den Rest der Wiedergabe aus.
-                     * Der Wechsel auf STREAM passiert in STREAMING nach WAKE_LED_FRAMES Frames. */
-                    mic_led(LED_STATE_WAKE);
-                    wake_led_frames = WAKE_LED_FRAMES;
+                    /* Hier nie den Mikrofon-Task anhalten (Refs #544): ein vTaskDelay ließ den I2S-RX-DMA
+                     * überlaufen und die AEC fiel für den Rest der Wiedergabe aus. */
+                    mic_led(LED_STATE_STREAM);
                     /* VAD und Senden übernimmt der strm_task (Refs #544), START wartet in derselben Queue wie die Frames. */
                     stream_id++;
                     strm_push(STRM_MSG_START, NULL, stream_id, by_wakeword, vad_silence_frames);
@@ -1671,8 +1666,6 @@ static void mic_task(void *arg)
             }
 
             case AUDIO_STATE_STREAMING: {
-                if (wake_led_frames > 0 && --wake_led_frames == 0)
-                    mic_led(LED_STATE_STREAM);
                 strm_push(STRM_MSG_FRAME, mono, stream_id, false, 0);   /* Senden und VAD im strm_task (Refs #544) */
                 s_stream_frames++;
                 bool ptt_end   = (was_ptt && !s_ptt_active);
@@ -1683,7 +1676,6 @@ static void mic_task(void *arg)
                 if (ptt_end || vad_end || timed_out) {
                     strm_push(STRM_MSG_END, NULL, stream_id, false, 0);   /* sendet audio_end und gibt die VAD frei */
                     mic_led(LED_STATE_IDLE);
-                    wake_led_frames = 0;
                     state = AUDIO_STATE_IDLE;
                     if (s_virtual_listen_frames > 0) {
                         s_virtual_listen_frames = 0;
@@ -2300,7 +2292,14 @@ void hannah_audio_init(void)
     }
 #endif
     heap_mark("ww_task");
-    xTaskCreatePinnedToCore(mic_task, "mic", 8192, NULL, 5, NULL, 0);
+    /* Stack im PSRAM (Refs #563): spart 8 KB internes RAM. Der mic_task macht keine Flash-Zugriffe (NVS, Partition,
+     * SPIFFS lösen aus einem PSRAM-Stack ein assert() aus, siehe cache_utils.c): er liest I2S, rechnet Beamforming, AEC
+     * und Resampler, reicht Frames an ww_task und strm_task weiter und sendet UDP; seine großen Puffer liegen schon im
+     * PSRAM. Schlägt die Anlage fehl, läuft er wie bisher mit internem Stack, die Aufnahme fällt nie still aus. */
+    if (xTaskCreatePinnedToCoreWithCaps(mic_task, "mic", 8192, NULL, 5, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGW(TAG, "mic_task: Stack im PSRAM nicht möglich, nehme internen Stack.");
+        xTaskCreatePinnedToCore(mic_task, "mic", 8192, NULL, 5, NULL, 0);
+    }
     heap_mark("mic_task");
 #else
     update_idle_led();

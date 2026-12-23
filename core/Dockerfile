@@ -4,7 +4,7 @@
 # gcc/make/headers never end up in the runtime image.
 # Stays on Python 3.14: av (PyAV) has no wheel for 3.15 yet, so pip would need pkg-config
 # and the FFmpeg development libraries (#501). renovate.json holds the base image back.
-FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f AS builder
+FROM python:3.14-slim@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
@@ -14,7 +14,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
 # ---- runtime ----
-FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+FROM python:3.14-slim@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
 
 # stdout is block-buffered when it's not a TTY (always true in a container),
 # so print() output (e.g. the first-run admin account announcement in

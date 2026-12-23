@@ -1,10 +1,13 @@
 import json
 import re
+from datetime import datetime
 from typing import Callable, Optional
+from hannah.models.presence_source import PresenceSource
 from hannah.models.user import User
 from werkzeug.security import check_password_hash, generate_password_hash
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+SELF_USERNAME = "hannah"  # Hannah's own user, never counts as somebody at home
 DUMMY_HASH = "scrypt:32768:8:1$3vcmJuZVX7ZD6OJj$71778a0231aec9c7a99d239f115f3a6a25bef7118dbba606c8f62883d252f6d71bd974519f90785827c1e45704ed7b867f31a374f26efe895241de19d448091a"
 
 class UserManager:
@@ -24,6 +27,8 @@ class UserManager:
         # gebunden werden können und sich sonst gegenseitig am Nachverdrahten hindern.
         self._wired_residents: set[int] = set()
         self._wired_mood: set[int] = set()
+        # fn(user) for came_home / left_home / presence_changed, bound late like the pushers
+        self._presence_listeners: dict[str, Callable[[User], None]] = {}
         self._loadAll()
 
     def set_residents_pusher(self, fn: Callable[[str, bool, str], None]):
@@ -45,6 +50,8 @@ class UserManager:
         if user.id not in self._users:
             self._users[user.id] = user
             self._wire_residents_bridge(user)
+            for event, fn in self._presence_listeners.items():
+                user.on(event, fn)
         return self._users[user.id]
 
     def refresh_residents_bridge(self, user: User):
@@ -137,6 +144,38 @@ class UserManager:
             if link and link[1] == "roomie":
                 ids.add(link[0])
         return ids
+
+    def on_presence(self, event: str, fn: Callable[[User], None]):
+        """Registers fn for 'came_home', 'left_home' or 'presence_changed' of every user."""
+        self._presence_listeners[event] = fn
+        for user in list(self._users.values()):
+            user.on(event, fn)
+
+    def is_household_member(self, user: User) -> bool:
+        """A resident whose presence matters, not Hannah herself and not a guest or pet.
+        A Residents link decides the type if there is one, else the user's own type."""
+        if user.username == SELF_USERNAME:
+            return False
+        link = self._resident_link(user)
+        return (link[1] if link else user.type) == "roomie"
+
+    def anyone_home(self) -> bool:
+        """Is one of the household at home? Counts members Hannah can know something about:
+        linked to Residents, with an enabled presence source, or reported since the start.
+        Unknown counts as at home (#281), so that nothing is released by mistake."""
+        with_source = {s.user_id for s in PresenceSource.select(self._db()).where(enabled=1).all()}
+        linked = self.get_roomie_ids()
+        for user in self.users():
+            if not self.is_household_member(user):
+                continue
+            link = self._resident_link(user)
+            tracked = (link and link[0] in linked) or user.id in with_source or user.presence_known
+            if tracked and (not user.presence_known or user.is_home):
+                return True
+        return False
+
+    def users_whose_night_ended(self, now: datetime) -> list[User]:
+        return [u for u in self.users() if u.night_is_over(now)]
 
     def _loadAll(self):
         users = User.select(self._db()).order_by("id").all()

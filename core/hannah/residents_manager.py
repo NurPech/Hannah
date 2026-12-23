@@ -19,18 +19,13 @@ class ResidentsClient:
     Auf Ankunft/Abreise von Roomies und Gästen wird mit Callbacks reagiert.
     """
 
-    def __init__(self, cfg: dict, user_manager):
+    def __init__(self, cfg: dict):
         self._lock = threading.Lock()
         # Key ist (resident_cls, roomie_id), nicht nur roomie_id — ein Gast und ein
         # Roomie können denselben Namen haben (separate Präfixe im Residents-Adapter).
         self._residents: dict[tuple[type, str], Resident] = {}
 
         self.hannah_name = cfg.get("hannah_roomie", "hannah")
-
-        # Maßgebliche Quelle für "echte Bewohner" (vs. Gäste/Pets) ist die User Registry
-        # (User.type == "roomie" über den verlinkten Residents-Account), nicht mehr eine
-        # statische Config-Liste — vermeidet doppelte Pflege seit #72.
-        self._user_manager = user_manager
 
         # Set by main.py: fn(resident_id, presence_state, resident_type, action) → sends SetResident via gRPC adapter
         self._setter: Optional[Callable[[str, int, "pb.ResidentType", int], bool]] = None
@@ -180,24 +175,3 @@ class ResidentsClient:
                 f"Residents: {roomie} → mood {mood!r} ({resident_type}) "
                 "NICHT zugestellt — kein Adapter über AgentConnect verbunden."
             )
-
-    # ------------------------------------------------------------------
-    # Cache lesen
-
-    def is_home(self, roomie_id: Optional[str] = None) -> bool:
-        """Gibt zurück, ob mindestens einer der betrachteten Roomies aktuell zuhause ist.
-
-        Ein Roomie ohne jedes bekannte Presence-Update seit Prozessstart (kein Eintrag
-        in self._residents, oder presence_state noch None) zählt konservativ als
-        "könnte zuhause sein", nicht als "weg" (#281) — sonst meldet is_home() nach
-        jedem Core-Neustart fälschlich "niemand zuhause", bis zufällig die nächste
-        echte Arrival/Departure-Kante durchläuft. Betroffene Aufrufer (z.B. die
-        OTA-Freigabe) sollen im Zweifel abwarten statt fälschlich freizugeben."""
-        ids = {roomie_id} if roomie_id else self._user_manager.get_roomie_ids()
-        for rid in ids:
-            matches = [r for r in self._residents.values() if r.roomie_id == rid]
-            if not matches:
-                return True
-            if any(r.presence_state is None or r.is_home() for r in matches):
-                return True
-        return False

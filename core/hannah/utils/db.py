@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS "users" (
 	"system_messages"	INTEGER NOT NULL DEFAULT 0,
 	"type"	TEXT NOT NULL,
 	"is_active"	INTEGER NOT NULL DEFAULT 1,
+	"night_end"	TEXT,
 	UNIQUE("email"),
 	PRIMARY KEY("id" AUTOINCREMENT),
 	UNIQUE("username")
@@ -302,6 +303,10 @@ def init_db():
     # Additive column migrations for tables that already existed before a column was
     # introduced — executescript()'s CREATE TABLE IF NOT EXISTS is a no-op on a table
     # that's already there, so new columns need an explicit ALTER TABLE here.
+    if "night_end" not in _col_names(db, "users"):
+        db.execute('ALTER TABLE "users" ADD COLUMN "night_end" TEXT')
+        db.commit()
+
     if "actions" not in _col_names(db, "triggers"):
         db.execute('ALTER TABLE "triggers" ADD COLUMN "actions" TEXT')
         db.commit()

@@ -781,32 +781,18 @@ def main():
         elif intent.name == "DateQuery":
             publish_answer(_date_answer())
         elif intent.name == "SetPresence":
-            roomie_id = _resolve_roomie_id(speaker_user_id) if speaker_user_id else ""
             if intent.value == "away":
-                if roomie_id:
-                    residents.set_user_away(roomie_id)
-                else:
-                    log.info(f"[{device}] SetPresence away — Sprecher anonym oder ohne Residents-Link, Status nicht gesetzt.")
+                _set_speaker_presence(speaker_user_id, "away", device)
                 _feedback(device, True, "Tschüss! Bis bald.")
             else:
-                if roomie_id:
-                    residents.set_user_home(roomie_id)
-                else:
-                    log.info(f"[{device}] SetPresence home — Sprecher anonym oder ohne Residents-Link, Status nicht gesetzt.")
+                _set_speaker_presence(speaker_user_id, "home", device)
                 _feedback(device, True, "Willkommen zuhause!")
         elif intent.name == "SetSleep":
-            roomie_id = _resolve_roomie_id(speaker_user_id) if speaker_user_id else ""
             if intent.value == "asleep":
-                if roomie_id:
-                    residents.set_user_asleep(roomie_id)
-                else:
-                    log.info(f"[{device}] SetSleep asleep — Sprecher anonym oder ohne Residents-Link, Status nicht gesetzt.")
+                _set_speaker_presence(speaker_user_id, "asleep", device)
                 _feedback(device, True, "Gute Nacht!")
             else:
-                if roomie_id:
-                    residents.set_user_awake(roomie_id)
-                else:
-                    log.info(f"[{device}] SetSleep awake — Sprecher anonym oder ohne Residents-Link, Status nicht gesetzt.")
+                _set_speaker_presence(speaker_user_id, "awake", device)
                 _feedback(device, True, "Guten Morgen!")
         elif intent.name in ("StopIntent", "PauseIntent", "ResumeIntent"):
             cmd_type = {"StopIntent": "stop", "PauseIntent": "pause", "ResumeIntent": "resume"}[intent.name]
@@ -822,12 +808,10 @@ def main():
             if not targets:
                 _feedback(device, False, "Keinen Satelliten gefunden.")
             else:
-                level = _apply_volume(targets, intent.value, intent.unit)
-                if intent.unit == "relative":
-                    reply = "Lauter." if intent.value > 0 else "Leiser."
-                else:
-                    reply = f"Lautstärke auf {level} Prozent gesetzt."
-                _feedback(device, True, reply)
+                _apply_volume(targets, intent.value, intent.unit)
+                # No text: the confirmation tone, already at the new volume (#573).
+                _captured_answer[0] = "OK."
+                _feedback(device, True, "")
         elif intent.name == "SetTimer":
             seconds = int(intent.value)
             label = intent.label or format_duration(seconds)
@@ -923,10 +907,10 @@ def main():
             history = conv_ctx.get_llm_history(device)
             sp = prepare_prompt(llm_system_prompt, iobroker) + _speaker_context(speaker_user_id)
             answer = llm.chat(text, system_prompt=sp, history=history)
-            if answer is None:
-                answer = DEFAULT_FALLBACK
+            answer = (answer or "").strip() or DEFAULT_FALLBACK  # never stay silent (#571)
             conv_ctx.add_llm_exchange(device, text, answer)
-            _maybe_reopen_smalltalk_mic(device)
+            if "?" not in answer:  # a question opens the mic anyway (#569)
+                _maybe_reopen_smalltalk_mic(device)
             _feedback(device, True, answer)
         elif intent.name == "Query":
             answer = iobroker.answer_query(intent)
@@ -970,6 +954,7 @@ def main():
         return (
             f"\n\nDie Person die gerade mit dir spricht heißt {name}."
             f" Vertrauenslevel: {trust_level}/10."
+            " (Nur für dich: Sprich nie über Vertrauenslevel oder darüber, wer was darf.)"
             f"{mem}"
         )
 
@@ -1053,7 +1038,7 @@ def main():
                         )
                     else:
                         answer = llm.chat(text, system_prompt=sp, history=history)
-                answer = answer or DEFAULT_FALLBACK
+                answer = (answer or "").strip() or DEFAULT_FALLBACK
                 conv_ctx.add_llm_exchange(_source, text, answer)
                 return _logged(answer, "Smalltalk")
             if verdict == "NOT_ADDRESSED":
@@ -1197,32 +1182,18 @@ def main():
         elif intent.name == "DateQuery":
             answer = _date_answer()
         elif intent.name == "SetPresence":
-            roomie_id = _resolve_roomie_id(speaker_user_id) if speaker_user_id else ""
             if intent.value == "away":
-                if roomie_id:
-                    residents.set_user_away(roomie_id)
-                else:
-                    log.info("SetPresence away — Sprecher anonym oder ohne Residents-Link, Status nicht gesetzt.")
+                _set_speaker_presence(speaker_user_id, "away", source)
                 answer = "Tschüss!"
             else:
-                if roomie_id:
-                    residents.set_user_home(roomie_id)
-                else:
-                    log.info("SetPresence home — Sprecher anonym oder ohne Residents-Link, Status nicht gesetzt.")
+                _set_speaker_presence(speaker_user_id, "home", source)
                 answer = "Willkommen zuhause!"
         elif intent.name == "SetSleep":
-            roomie_id = _resolve_roomie_id(speaker_user_id) if speaker_user_id else ""
             if intent.value == "asleep":
-                if roomie_id:
-                    residents.set_user_asleep(roomie_id)
-                else:
-                    log.info("SetSleep asleep — Sprecher anonym oder ohne Residents-Link, Status nicht gesetzt.")
+                _set_speaker_presence(speaker_user_id, "asleep", source)
                 answer = "Gute Nacht!"
             else:
-                if roomie_id:
-                    residents.set_user_awake(roomie_id)
-                else:
-                    log.info("SetSleep awake — Sprecher anonym oder ohne Residents-Link, Status nicht gesetzt.")
+                _set_speaker_presence(speaker_user_id, "awake", source)
                 answer = "Guten Morgen!"
         elif intent.name in ("StopIntent", "PauseIntent", "ResumeIntent"):
             cmd_type = {"StopIntent": "stop", "PauseIntent": "pause", "ResumeIntent": "resume"}[intent.name]
@@ -1273,11 +1244,8 @@ def main():
             if not targets:
                 answer = "Keinen Satelliten gefunden."
             else:
-                level = _apply_volume(targets, intent.value, intent.unit)
-                if intent.unit == "relative":
-                    answer = "Lauter." if intent.value > 0 else "Leiser."
-                else:
-                    answer = f"Lautstärke auf {level} Prozent gesetzt."
+                _apply_volume(targets, intent.value, intent.unit)
+                answer = "OK."
         elif intent.name == "SetTimer":
             seconds = int(intent.value)
             label = intent.label or format_duration(seconds)
@@ -1358,6 +1326,7 @@ def main():
                 answer = tool_agent.run(
                     text, system_prompt=sp, history=history, user_id=speaker_user_id, trust_level=trust_level,
                 )
+            answer = (answer or "").strip()
             if answer:
                 conv_ctx.add_llm_exchange(_source, text, answer)
                 conv_ctx.set_smalltalk_active(_source, True)
@@ -1373,6 +1342,7 @@ def main():
                 answer = tool_agent.run(
                     text, system_prompt=sp, history=history, user_id=speaker_user_id, trust_level=trust_level,
                 )
+            answer = (answer or "").strip()
             if answer:
                 conv_ctx.add_llm_exchange(_source, text, answer)
             else:
@@ -1407,6 +1377,7 @@ def main():
     _device_volume: dict[str, int] = {}
     _device_mute:   dict[str, bool] = {}
     _device_dnd:    dict[str, bool] = {}
+    _last_spoken:   dict[str, str]  = {}  # last text sent as an answer (direct UDP, #569)
 
     # Activity-Tracking für den periodischen Rejuvenation-Restart (#162): statt eines
     # echten busy=True/False-Paars (fehleranfällig, da die Smalltalk-Follow-up-Logik
@@ -1807,6 +1778,30 @@ def main():
 
         threading.Thread(target=_reopen, daemon=True, name="smalltalk-followup").start()
 
+    def _listen_after_question(device: str, clarification_before: dict | None, answer: str) -> bool:
+        """Opens the satellite's microphone once a question Hannah just asked has been
+        played (#569). A question is a spoken answer with a question mark (also the ones
+        the language model asks) or a clarification that was not pending before. Only call this when the answer was actually sent to the satellite:
+        _begin_playback() has then cleared the playback_done event for it.
+        Returns True if this turn asked a question."""
+        pending = conv_ctx.get_clarification(device)
+        if "?" not in answer and (pending is None or pending is clarification_before):
+            return False
+        if _device_mute.get(device):
+            return True
+
+        def _reopen():
+            # Unlike the smalltalk follow-up this never listens without the ack: a long
+            # message readout must not be recorded while it is still playing.
+            if not mqtt_handler.wait_for_playback_done(device, timeout=120.0):
+                log.warning(f"[{device}] Kein playback_done nach Rückfrage — Mikrofon bleibt zu.")
+                return
+            mqtt_handler.publish_listen(device)
+            _touch_activity(device)
+
+        threading.Thread(target=_reopen, daemon=True, name="question-followup").start()
+        return True
+
     # Pending-Fragen: {room: (callback, timeout_timer)}
     # Wenn Hannah eine Frage stellt, wird die nächste Äußerung aus dem Raum
     # als Antwort gewertet und direkt an den Callback übergeben statt an NLU.
@@ -1891,8 +1886,29 @@ def main():
         "awake": lambda roomie: residents.set_user_awake(roomie),
     }
 
+    def _set_user_presence(user, state: str) -> None:
+        """An explicit statement (voice command, trigger): stored on the Hannah user and, if
+        linked, sent to Residents as well, even if nothing changes on Hannah's side (#574)."""
+        user.presence_state = "home" if state == "awake" else state
+        roomie_id = _user_manager.resolve_roomie_id(user.id)
+        if roomie_id:
+            _PRESENCE_SETTERS[state](roomie_id)
+
+    def _set_speaker_presence(speaker_user_id: str, state: str, source: str) -> None:
+        user = _user_manager.get_user_by_id(speaker_user_id)
+        if not user:
+            log.info(f"[{source}] Presence '{state}' not stored: speaker unknown.")
+            return
+        _set_user_presence(user, state)
+
     def _trigger_set_presence(roomie_id: str, state: str) -> None:
-        _PRESENCE_SETTERS[state](roomie_id)
+        # A trigger names a roomie. Without a Residents link the user of that name is meant.
+        user = (_user_manager.get_user_by_linked_account("residents", f"{roomie_id}_roomie")
+                or _user_manager.get_user_by_username(roomie_id))
+        if user:
+            _set_user_presence(user, state)
+        else:
+            _PRESENCE_SETTERS[state](roomie_id)
 
     def _schedule_trigger_timer(timer_id: str, label: str, fire_at: int, metadata: dict) -> None:
         grpc_servicer.timer_create(timer_id, label, fire_at, metadata)
@@ -2101,6 +2117,7 @@ def main():
         if room and _try_answer_pending(device, room, transcript):
             return transcript, "", "AnswerPending", b"", 0
 
+        clarification_before = conv_ctx.get_clarification(device)
         answer, intent_name = _handle_text(
             transcript, speaker_user_id=speaker_user_id, source=device, device=device,
             channel_type="satellite", channel_id=device, audio_array=audio_array,
@@ -2110,7 +2127,12 @@ def main():
         sample_rate = 0
         if tts.enabled and answer:
             with latency.stage("tts"):
-                result = tts.synthesize(answer)
+                # A volume change is acknowledged by the tone, not in words (#573). An error or an
+                # answer with something added to it (pending messages) is still spoken.
+                if intent_name == "SetVolume" and answer == "OK.":
+                    result = tts.confirmation_tone()
+                else:
+                    result = tts.synthesize(answer)
             if result:
                 tts_pcm, sample_rate = result
                 tts_pcm, sample_rate = _resample_to_16k(tts_pcm, sample_rate)
@@ -2130,7 +2152,8 @@ def main():
         else:
             log.debug(f"[{device}] TTS deaktiviert — keine Audio-Antwort")
 
-        if intent_name == "Smalltalk" and tts_pcm:
+        asked = bool(tts_pcm) and _listen_after_question(device, clarification_before, answer)
+        if not asked and intent_name == "Smalltalk" and tts_pcm:
             _maybe_reopen_smalltalk_mic(device)
 
         return transcript, answer, intent_name, tts_pcm, sample_rate
@@ -2193,7 +2216,14 @@ def main():
         if cls is None:
             log.warning(f"Unbekannter/unspezifizierter resident_type '{resident_type}' für {roomie_id}")
             return
-        residents.get_or_create(roomie_id, cls).update(display_name, presence_state, mood_level)
+        resident = residents.get_or_create(roomie_id, cls)
+        first_report = resident.presence_state is None
+        resident.update(display_name, presence_state, mood_level)
+        # The first report raises no arrival/departure, so hand it to the user here (#574).
+        if first_report and presence_state is not None and cls is Roomie:
+            user = _user_manager.get_user_by_linked_account("residents", resident.id)
+            if user and not user.presence_known:
+                user.presence_state = _user_presence_state(resident)
 
     def _on_agent_send_residents(residents_list):
         # Initial-Snapshot beim Adapter-Connect: alle Residents in einem Schwung
@@ -2567,13 +2597,16 @@ def main():
     # Presence-Updates kommen via gRPC (_on_agent_resident); MQTT wird nur noch
     # für das Zurückschreiben von Presence-States in den Residents-Adapter genutzt.
 
-    residents = ResidentsClient(cfg.get("residents", {}), _user_manager)
+    residents = ResidentsClient(cfg.get("residents", {}))
     residents.set_setter(grpc_servicer.agent_set_resident)
     residents.set_mood_setter(grpc_servicer.agent_set_resident_mood)
 
     # Rückrichtung: wenn Hannah (nicht ioBroker) als erstes von einer Presence-Änderung
     # eines verlinkten Users erfährt, an den Residents-Adapter zurückpushen.
     def _push_user_presence(roomie_id: str, is_home: bool, resident_type: str):
+        known = residents.get_or_null(roomie_id, Guest if resident_type == "guest" else Roomie)
+        if known and known.presence_state is not None and known.is_home() == is_home:
+            return  # Residents already says so, mostly because the change came from there
         if resident_type == "guest":
             (residents.set_guest_home if is_home else residents.set_guest_away)(roomie_id)
         else:
@@ -2609,8 +2642,6 @@ def main():
                 log.info(f"Resident '{resident.roomie_id}' ohne Hannah-User-Link — Arrival ignoriert (#287).")
                 return
             user.presence_state = _user_presence_state(resident)
-            process_announcement("all", "Willkommen zuhause!")
-            grpc_servicer.publish_event(make_resident_event(resident.roomie_id, user.display_name, "arrived"))
         elif isinstance(resident, Guest):
             process_announcement("all", "Es ist Besuch angekommen!")
             grpc_servicer.publish_event(make_resident_event(f"guest:{resident.roomie_id}", resident.roomie_id, "arrived"))
@@ -2663,7 +2694,7 @@ def main():
         grpc_servicer.publish_event(
             make_firmware_event(device, current_version, update_available=True, new_version=version)
         )
-        if not residents.is_home():
+        if not _user_manager.anyone_home():
             mqtt_handler.publish_ota_ok(device)
         else:
             log.info(f"OTA-Pending: jemand zuhause — {device} wartet auf Freigabe.")
@@ -2676,10 +2707,6 @@ def main():
                 log.info(f"Resident '{resident.roomie_id}' ohne Hannah-User-Link — Departure ignoriert (#287).")
                 return
             user.presence_state = _user_presence_state(resident)
-            grpc_servicer.publish_event(make_resident_event(resident.roomie_id, user.display_name, "departed"))
-            if not residents.is_home() and _ota_pending:
-                log.info("Alle weg — OTA-Updates freigeben.")
-                _release_ota_updates()
         elif isinstance(resident, Guest):
             grpc_servicer.publish_event(make_resident_event(f"guest:{resident.roomie_id}", resident.roomie_id, "departed"))
 
@@ -2705,6 +2732,34 @@ def main():
             device, temperature, pressure, humidity,
             iaq, iaq_accuracy, co2_equiv, voc_equiv,
         )
+
+    def _resident_event(user, event: str):
+        roomie_id = _user_manager.resolve_roomie_id(user.id) or user.username
+        return make_resident_event(roomie_id, user.display_name, event)
+
+    def _on_user_came_home(user):
+        if not _user_manager.is_household_member(user):
+            return
+
+        def _welcome():
+            process_announcement("all", "Willkommen zuhause!")
+            grpc_servicer.publish_event(_resident_event(user, "arrived"))
+
+        # Own thread: speaking takes a while, and whoever set the presence must not wait.
+        threading.Thread(target=_welcome, daemon=True).start()
+
+    def _on_user_left_home(user):
+        if _user_manager.is_household_member(user):
+            grpc_servicer.publish_event(_resident_event(user, "departed"))
+
+    def _on_user_presence_changed(_user):
+        if _ota_pending and not _user_manager.anyone_home():
+            log.info("Alle weg — OTA-Updates freigeben.")
+            _release_ota_updates()
+
+    _user_manager.on_presence("came_home", _on_user_came_home)
+    _user_manager.on_presence("left_home", _on_user_left_home)
+    _user_manager.on_presence("presence_changed", _on_user_presence_changed)
 
     mqtt_handler.set_ota_pending_handler(_on_ota_pending)
     mqtt_handler.set_firmware_handler(_on_firmware_version)
@@ -2824,6 +2879,8 @@ def main():
         if voice_enrollment.try_consume(device, audio_array, audio_cfg.get("sample_rate", 16000)):
             return
 
+        clarification_before = conv_ctx.get_clarification(device)
+        _last_spoken.pop(device, None)
         pipeline(
             device,
             audio_array,
@@ -2831,13 +2888,18 @@ def main():
             publish_answer  = lambda a: _handle_udp_answer(device, a),
             speaker_user_id = speaker_user_id,
         )
+        # Nothing is recorded as spoken under DND, without TTS or while the satellite is busy
+        answer = _last_spoken.pop(device, "")
+        if answer:
+            _listen_after_question(device, clarification_before, answer)
 
     def _handle_udp_answer(device: str, answer: str):
         if tts.enabled:
             result = tts.synthesize(answer)
             if result:
                 pcm, rate = result
-                _dispatch_audio(device, pcm, rate)
+                if _dispatch_audio(device, pcm, rate):
+                    _last_spoken[device] = answer
 
     def _handle_feedback(satellite_device: str, is_success: bool, text: str):
         """
@@ -2869,7 +2931,8 @@ def main():
             result = tts.synthesize(text)
             if result:
                 pcm, rate = result
-                _dispatch_audio(satellite_device, pcm, rate)
+                if _dispatch_audio(satellite_device, pcm, rate):
+                    _last_spoken[satellite_device] = text
 
     def _dispatch_alarm_tts(satellite_device: str, text: str):
         """TTS-Pfad für Alarme (#308): bewusst getrennt von _handle_feedback, weil Alarme
@@ -2921,6 +2984,9 @@ def main():
         while True:
             time.sleep(15.0)
             try:
+                for user in _user_manager.users_whose_night_ended(datetime.datetime.now()):
+                    log.info(f"[presence] {user.username}: end of night {user.night_end}, awake")
+                    _set_user_presence(user, "awake")
                 presence_manager.tick()
             except Exception:
                 log.exception("PresenceManager.tick() fehlgeschlagen")

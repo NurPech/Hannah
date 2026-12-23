@@ -876,6 +876,24 @@ class TestUserManagementRpcs:
 
         assert user.password_hash == "old-hash"
 
+    def test_update_user_night_end(self):
+        user = MagicMock(night_end="07:00")
+        user_manager = MagicMock(get_user_by_id=MagicMock(return_value=user))
+        servicer = _make_server(user_manager=user_manager)
+
+        servicer.UpdateUser(UpdateUserRequest(user_id=1), MagicMock())
+        assert user.night_end == "07:00"  # absent = unchanged
+
+        servicer.UpdateUser(UpdateUserRequest(user_id=1, night_end="10:30"), MagicMock())
+        assert user.night_end == "10:30"
+
+        response = servicer.UpdateUser(UpdateUserRequest(user_id=1, night_end="25:00"), MagicMock())
+        assert response.ok is False
+        assert user.night_end == "10:30"
+
+        servicer.UpdateUser(UpdateUserRequest(user_id=1, night_end=""), MagicMock())
+        assert user.night_end == ""
+
     def test_delete_user_ok(self):
         delete = MagicMock(return_value=True)
         servicer = _make_server(user_manager=MagicMock(delete_user=delete))

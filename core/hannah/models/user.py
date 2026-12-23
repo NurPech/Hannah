@@ -1,3 +1,6 @@
+import time
+from datetime import datetime, timedelta
+
 from hannah.utils import EventEmitterMixin
 from pyorm import BaseModel
 
@@ -5,7 +8,7 @@ class User(BaseModel, EventEmitterMixin):
     __table__ = "users"
     __primary_key__ = "id"
     __slots__ = (
-        "id", "username", "display_name","email", "password_hash", "trust_level", "mood_level", "system_messages","is_active", "type", "_db", "_cached_linked_accounts", "_cached_enabled_automations", "_presence_state"
+        "id", "username", "display_name","email", "password_hash", "trust_level", "mood_level", "system_messages","is_active", "type", "_db", "_cached_linked_accounts", "_cached_enabled_automations", "_presence_state", "_presence_known", "_asleep_since", "night_end"
     )
 
     # Tristate, deckt sich 1:1 mit dem Residents-Adapter-Tristate (0/1/2, siehe
@@ -19,6 +22,26 @@ class User(BaseModel, EventEmitterMixin):
         self._cached_linked_accounts = None
         self._cached_enabled_automations = None
         self._presence_state = "away"
+        # False until any source has reported since the start: "away" is then only the default (#574).
+        self._presence_known = False
+        self._asleep_since = 0.0
+        if not hasattr(self, "night_end"):
+            self.night_end = None
+
+    def night_is_over(self, now: datetime) -> bool:
+        """True once this user's end of night has passed since they fell asleep (#575)."""
+        if not self.is_asleep or not self.night_end:
+            return False
+        hour, minute = (int(part) for part in self.night_end.split(":"))
+        fell_asleep = datetime.fromtimestamp(self._asleep_since)
+        end = fell_asleep.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if end <= fell_asleep:
+            end += timedelta(days=1)
+        return now >= end
+
+    @property
+    def presence_known(self):
+        return self._presence_known
 
     @property
     def presence_state(self):
@@ -29,12 +52,16 @@ class User(BaseModel, EventEmitterMixin):
     def presence_state(self, value):
         if value not in self.PRESENCE_STATES:
             raise ValueError(f"invalid presence_state: {value!r}")
-        if value == self._presence_state:
+        was_known = self._presence_known
+        if value == self._presence_state and was_known:
             return
+        self._presence_known = True
         old = self._presence_state
         was_home, is_home = old != "away", value != "away"
         was_asleep, is_asleep = old == "asleep", value == "asleep"
         self._presence_state = value
+        if is_asleep and not was_asleep:
+            self._asleep_since = time.time()
         if is_home and not was_home:
             self._emit("arrival")
         elif was_home and not is_home:
@@ -43,6 +70,12 @@ class User(BaseModel, EventEmitterMixin):
             self._emit("fell_asleep")
         elif was_asleep and not is_asleep:
             self._emit("woke_up")
+        # A real change, not the first report after the start (#574).
+        if was_known and is_home and not was_home:
+            self._emit("came_home")
+        elif was_known and was_home and not is_home:
+            self._emit("left_home")
+        self._emit("presence_changed")
 
     @property
     def is_home(self):
