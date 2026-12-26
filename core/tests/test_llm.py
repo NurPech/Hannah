@@ -2,9 +2,10 @@ import logging
 import re
 from unittest.mock import MagicMock, patch
 
+import pytest
 import requests
 
-from hannah.llm import DummyLLM, LLMClient, OllamaLLM, OpenAICompatibleLLM, load
+from hannah.llm import DummyLLM, LLMClient, OllamaLLM, OpenAICompatibleLLM, load, resolve_addressee
 
 
 class _StubLLM(LLMClient):
@@ -373,3 +374,29 @@ class TestToolCallFailure:
             result = llm.chat_with_tools([{"role": "user", "content": "x"}], [])
 
         assert "error" not in result
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# resolve_addressee() (#576)
+
+_LONG = "Gut sechzig Kilometer werden es bis zur Baustelle sein."
+
+
+class TestResolveAddressee:
+    @pytest.mark.parametrize("text", ["Hallo.", "Ja, bitte.", "Bitte höre auf."])
+    def test_a_short_utterance_is_never_dropped(self, text):
+        assert resolve_addressee("NOT_ADDRESSED", text, device_command=False, satellite=True) == "SMALLTALK"
+
+    @pytest.mark.parametrize("verdict", ["SMALLTALK", "NOT_ADDRESSED", "COMMAND"])
+    def test_a_device_command_of_the_nlu_wins(self, verdict):
+        assert resolve_addressee(verdict, _LONG, device_command=True, satellite=True) == "COMMAND"
+
+    def test_a_satellite_recording_can_be_overheard(self):
+        assert resolve_addressee("NOT_ADDRESSED", _LONG, device_command=False, satellite=True) == "NOT_ADDRESSED"
+
+    def test_a_written_message_is_never_dropped(self):
+        assert resolve_addressee("NOT_ADDRESSED", _LONG, device_command=False, satellite=False) == "SMALLTALK"
+
+    @pytest.mark.parametrize("verdict", ["SMALLTALK", "COMMAND"])
+    def test_other_verdicts_stay(self, verdict):
+        assert resolve_addressee(verdict, _LONG, device_command=False, satellite=True) == verdict

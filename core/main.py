@@ -24,7 +24,7 @@ import numpy as np
 
 from hannah.models.linked_account import LinkedAccount
 from hannah.user_manager import UserManager
-from hannah.utils.db import get_db, init_db
+from hannah.utils.db import DB_PATH, get_db, init_db
 from hannah import activity_log
 from hannah.utils.activity_db import init_activity_db
 from hannah.residents import Roomie, Guest, Pet, Resident, AWAY_PRESENCE_STATE, HOME_PRESENCE_STATE, NIGHT_PRESENCE_STATE
@@ -50,10 +50,10 @@ from hannah.mqtt_handler import MQTTHandler
 from hannah.nlu import NLU, Intent, build_category_clarification_question, build_clarification_question, build_device_clarification_question, resolve_clarification_answer, resolve_yes_no
 from hannah.residents_manager import ResidentsClient
 from hannah.stt import STT
-from hannah.tts import TTS
+from hannah.tts import TTS, resolve_piper_voice
 from hannah.udp_server import UDPServer
 from hannah.conversation import ConversationContext
-from hannah.llm import DEFAULT_FALLBACK, load as load_llm, prepare_prompt
+from hannah.llm import DEFAULT_FALLBACK, load as load_llm, prepare_prompt, is_short_utterance, resolve_addressee
 from hannah.voiceid import load as load_voiceid, is_hannah_self
 from hannah.voice_enrollment import VoiceEnrollmentManager
 from hannah.tool_agent import ToolAgent
@@ -279,7 +279,12 @@ def main():
     typed_devices.add_listener(_refresh_nlu_devices)
     # Geräte-Abfragen ("wie warm ist es", "ist das Fenster offen") beantwortet die Registry (#387)
     iobroker.set_answerer(device_answers.DeviceAnswers(typed_devices, lambda: nlu._rooms).answer)
-    tts = TTS(cfg.get("tts", {}))
+    # Die Stimme aus den Settings geht vor tts.model (#582); Core legt sie neben hannah.db ab.
+    tts = TTS(resolve_piper_voice(
+        cfg.get("tts", {}),
+        (settings_manager.get_settings_dict("tts").get("voices") or {}).get("piper"),
+        os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "voices"),
+    ))
     voiceid_client = load_voiceid(cfg.get("voice_id", {}))
 
     # Kontinuierliches Self-Talk-Enrollment (#216): jede frisch synthetisierte TTS-Antwort
@@ -385,8 +390,9 @@ def main():
             or _user_manager.get_user_by_username(speaker_user_id)
         )
 
-    def _requester_trust(speaker_user_id) -> int:
-        user = _resolve_requester(speaker_user_id)
+    def _requester_trust(speaker_user_id, speaker_trusted: bool = True) -> int:
+        """speaker_trusted=False: a weak VoiceID match, which gets guest rights (#578)."""
+        user = speaker_trusted and _resolve_requester(speaker_user_id)
         return user.trust_level if user else GUEST_TRUST_LEVEL
 
     def _requester_name(speaker_user_id) -> str:
@@ -584,7 +590,8 @@ def main():
     # ------------------------------------------------------------------
     # Kern-Pipeline: numpy-Array → Intent → Gerät schalten (Sprach-Pfad)
 
-    def pipeline(device: str, audio_array, publish_error, publish_answer, speaker_user_id: str = ""):
+    def pipeline(device: str, audio_array, publish_error, publish_answer,
+                 speaker_user_id: str = "", speaker_trusted: bool = True):
         # Activity-Log (#220): kein Return-Wert in dieser Funktion (Callback-basiert),
         # daher Erfassung über lokale Wrapper statt Umbau der Dispatch-Logik. publish_answer
         # ist ein Parameter (Shadowing ohne UnboundLocalError-Risiko); _feedback ist der
@@ -643,7 +650,8 @@ def main():
             return
 
         # Offene Rückfrage auflösen
-        if conv_ctx.has_clarification(device):
+        answering = conv_ctx.has_clarification(device)
+        if answering:
             clarification = conv_ctx.get_clarification(device)
             kind = clarification.get("type", "room")
             if kind in ("alarm_expand", "alarm_delete_series"):
@@ -696,7 +704,7 @@ def main():
                     name = _requester_name(speaker_user_id)
                     count = iobroker.execute(
                         orig, satellite_device=device,
-                        trust_level=_requester_trust(speaker_user_id), denied=denied,
+                        trust_level=_requester_trust(speaker_user_id, speaker_trusted), denied=denied,
                         requester_name=name, unsupported=unsupported,
                     )
                     conv_ctx.update_from_intent(device, orig)
@@ -737,6 +745,10 @@ def main():
             f"[{device}] Intent: {intent.name} | "
             f"Raum: {intent.room} | Gerät: {intent.device} | Wert: {intent.value}"
         )
+
+        if intent.name in ("Smalltalk", "Unknown") and not answering and _overheard(text, device, speaker_user_id):
+            _log_pipeline_activity()
+            return
 
         # Mehrdeutige Kategorie (z.B. "Küche hoch" mit Rolladen UND Klimaanlage) → Rückfrage (#272)
         if intent.category_candidates:
@@ -905,7 +917,7 @@ def main():
                 _stop_collector_capture(target)
         elif intent.name == "Smalltalk":
             history = conv_ctx.get_llm_history(device)
-            sp = prepare_prompt(llm_system_prompt, iobroker) + _speaker_context(speaker_user_id)
+            sp = prepare_prompt(llm_system_prompt, iobroker) + _speaker_context(speaker_user_id, speaker_trusted)
             answer = llm.chat(text, system_prompt=sp, history=history)
             answer = (answer or "").strip() or DEFAULT_FALLBACK  # never stay silent (#571)
             conv_ctx.add_llm_exchange(device, text, answer)
@@ -925,7 +937,7 @@ def main():
             name = _requester_name(speaker_user_id)
             count = iobroker.execute(
                 intent, satellite_device=device,
-                trust_level=_requester_trust(speaker_user_id), denied=denied,
+                trust_level=_requester_trust(speaker_user_id, speaker_trusted), denied=denied,
                 requester_name=name, unsupported=unsupported,
             )
             conv_ctx.update_from_intent(device, intent)
@@ -940,7 +952,7 @@ def main():
         _log_pipeline_activity()
 
     # ------------------------------------------------------------------
-    def _speaker_context(speaker_user_id: str) -> str:
+    def _speaker_context(speaker_user_id: str, speaker_trusted: bool = True) -> str:
         """Gibt einen Zusatz-Abschnitt für den System-Prompt zurück der Sprecher-Info enthält."""
         if not speaker_user_id:
             return ""
@@ -948,9 +960,9 @@ def main():
         if not user:
             return f"\n\nDie Person die gerade mit dir spricht heißt {speaker_user_id}."
         name        = user.display_name
-        trust_level = user.trust_level
+        trust_level = _requester_trust(speaker_user_id, speaker_trusted)
         # relationship_level: noch nicht implementiert, Platzhalter für spätere Erweiterung
-        mem = memory.format_for_prompt(speaker_user_id)
+        mem = memory.format_for_prompt(speaker_user_id) if speaker_trusted else ""
         return (
             f"\n\nDie Person die gerade mit dir spricht heißt {name}."
             f" Vertrauenslevel: {trust_level}/10."
@@ -958,9 +970,28 @@ def main():
             f"{mem}"
         )
 
+    def _overheard(text: str, source: str, speaker_user_id: str) -> bool:
+        """True if a satellite recording that would go to the language model is not addressed
+        to Hannah, e.g. speech from a video (#576). Asked for the first sentence, too."""
+        if is_short_utterance(text):
+            return False  # never dropped, so the call can be saved
+        verdict = _classify_addressee(text, source)
+        verdict = resolve_addressee(verdict, text, device_command=nlu.is_device_command(text), satellite=True)
+        if verdict != "NOT_ADDRESSED":
+            return False
+        log.info(f"[{source}] Classifier: not addressed to Hannah, ignored: {text!r}", extra=TRANSCRIPT)
+        return True
+
+    def _classify_addressee(text: str, source: str) -> str:
+        """The classifier is its own short call: behind the agent's prompt the model often called
+        `speak` instead of giving a verdict (#576). The price is the agent's prompt cache (#407)."""
+        with latency.stage("llm"):
+            return llm.classify(text, history=conv_ctx.get_llm_history(source))
+
     def _handle_text(
         text: str, speaker_user_id: str = "", source: str = "", device: str = "",
         channel_type: str = "", channel_id: str = "", audio_array=None, sample_rate: int = 16000,
+        speaker_trusted: bool = True,
     ) -> tuple[str, str]:
         """
         Verarbeitet einen Text-Befehl durch NLU und gibt (Antwort, Intent-Name) zurück.
@@ -978,7 +1009,7 @@ def main():
         # #366: ioBroker-textCommand bleibt ungeprüft (None) — wer den State schreiben kann,
         # kann das Gerät in ioBroker ohnehin direkt schalten. Alle anderen Kanäle: Sprecher/
         # verknüpfter Account, sonst Gast.
-        trust_level = None if channel_type == "iobroker" else _requester_trust(speaker_user_id)
+        trust_level = None if channel_type == "iobroker" else _requester_trust(speaker_user_id, speaker_trusted)
 
         def _logged(answer: str, intent_name: str, intent=None) -> tuple[str, str]:
             # activity_log.user_id ist INTEGER — speaker_user_id kommt vom VoiceID-Pfad
@@ -1016,19 +1047,25 @@ def main():
         if phrase_reply is not None:
             return _logged(phrase_reply, "Trigger")
 
+        # An answer to a pending question is never classified as overheard (#576).
+        answering = conv_ctx.has_clarification(_source)
+        classified = False
+
         # Smalltalk-Modus: LLM-Classifier vor NLU schalten
-        if conv_ctx.is_smalltalk_active(_source):
+        if conv_ctx.is_smalltalk_active(_source) and not answering:
             history = conv_ctx.get_llm_history(_source)
-            # Classifier und Antwort teilen sich den Prompt-Anfang des Tool-Agents (#407), damit
-            # Ollama seinen Prompt-Cache zwischen den Aufrufen behält.
-            sp = prepare_prompt(llm_system_prompt, iobroker) + _speaker_context(speaker_user_id)
-            with latency.stage("llm"):
-                verdict = tool_agent.classify(text, system_prompt=sp, history=history)
-            if verdict == "SMALLTALK" and nlu.is_device_command(text):
-                # Ein kleines Modell hält auch "Balkon an." für Smalltalk (#434). Erkennt die NLU
-                # einen echten Gerätebefehl, gewinnt sie.
-                log.info(f"[{_source}] Classifier → SMALLTALK, aber die NLU erkennt einen Gerätebefehl — weiter mit NLU")
-                verdict = "COMMAND"
+            sp = prepare_prompt(llm_system_prompt, iobroker) + _speaker_context(speaker_user_id, speaker_trusted)
+            verdict = _classify_addressee(text, _source)
+            classified = True
+            # Ein kleines Modell hält auch "Balkon an." für Smalltalk (#434). Erkennt die NLU
+            # einen echten Gerätebefehl, gewinnt sie.
+            raw_verdict = verdict
+            verdict = resolve_addressee(
+                verdict, text, device_command=verdict != "COMMAND" and nlu.is_device_command(text),
+                satellite=channel_type == "satellite",
+            )
+            if verdict != raw_verdict:
+                log.info(f"[{_source}] Classifier → {raw_verdict}, korrigiert auf {verdict}")
             if verdict == "SMALLTALK":
                 log.debug(f"[{_source}] Classifier → SMALLTALK (Modus aktiv)")
                 with latency.stage("llm"):
@@ -1149,6 +1186,11 @@ def main():
             f"Raum: {intent.room} | Gerät: {intent.device} | Wert: {intent.value} | SpeakerUser: {speaker_user_id}",
             extra=TRANSCRIPT,
         )
+
+        if (channel_type == "satellite" and intent.name in ("Smalltalk", "Unknown")
+                and not answering and not classified
+                and _overheard(text, _source, speaker_user_id)):
+            return _logged("", "Ignored", intent)
 
         if intent.category_candidates:
             question = build_category_clarification_question(intent.category_candidates)
@@ -1320,7 +1362,7 @@ def main():
                                             payload={"recipient_id": target.id, "reply_to_id": None, "remaining": []})
                 answer = "Was möchtest du ausrichten?"
         elif intent.name == "Smalltalk":
-            sp = prepare_prompt(llm_system_prompt, iobroker) + _speaker_context(speaker_user_id)
+            sp = prepare_prompt(llm_system_prompt, iobroker) + _speaker_context(speaker_user_id, speaker_trusted)
             history = conv_ctx.get_llm_history(_source)
             with latency.stage("llm"):
                 answer = tool_agent.run(
@@ -1336,7 +1378,7 @@ def main():
             answer = iobroker.answer_query(intent) or "Keine Antwort verfügbar."
             conv_ctx.update_from_intent(_source, intent)
         elif intent.name == "Unknown":
-            sp = prepare_prompt(llm_system_prompt, iobroker) + _speaker_context(speaker_user_id)
+            sp = prepare_prompt(llm_system_prompt, iobroker) + _speaker_context(speaker_user_id, speaker_trusted)
             history = conv_ctx.get_llm_history(_source)
             with latency.stage("llm"):
                 answer = tool_agent.run(
@@ -2063,7 +2105,7 @@ def main():
         """
         _touch_activity(device)
         with latency.stage("voiceid"):
-            speaker_user_id = voiceid_client.identify(pcm_bytes)
+            speaker_user_id, speaker_trusted = voiceid_client.identify(pcm_bytes)
         if is_hannah_self(speaker_user_id):
             log.info(f"[{device}] Audio als Hannahs eigene Stimme erkannt ({speaker_user_id}) — verworfen (#216).")
             return "", "", "Ignored", b"", 0
@@ -2121,6 +2163,7 @@ def main():
         answer, intent_name = _handle_text(
             transcript, speaker_user_id=speaker_user_id, source=device, device=device,
             channel_type="satellite", channel_id=device, audio_array=audio_array,
+            speaker_trusted=speaker_trusted,
         )
 
         tts_pcm = b""
@@ -2869,7 +2912,7 @@ def main():
         if len(audio_array) == 0:
             return
 
-        speaker_user_id = voiceid_client.identify(raw_pcm)
+        speaker_user_id, speaker_trusted = voiceid_client.identify(raw_pcm)
         if is_hannah_self(speaker_user_id):
             log.info(f"[{device}] Audio als Hannahs eigene Stimme erkannt ({speaker_user_id}) — verworfen (#216).")
             return
@@ -2887,6 +2930,7 @@ def main():
             publish_error   = lambda m: log.error(f"[{device}] {m}"),
             publish_answer  = lambda a: _handle_udp_answer(device, a),
             speaker_user_id = speaker_user_id,
+            speaker_trusted = speaker_trusted,
         )
         # Nothing is recorded as spoken under DND, without TTS or while the satellite is busy
         answer = _last_spoken.pop(device, "")

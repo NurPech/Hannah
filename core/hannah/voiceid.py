@@ -11,6 +11,7 @@ Konfiguration (config.yaml):
       enabled: false
       base_url: "http://localhost:8765"
       timeout_sec: 3.0
+      trust_threshold: 0.30   # below: guest rights and no memories (#578)
 """
 from __future__ import annotations
 
@@ -33,6 +34,10 @@ VOICEID_SAMPLE_RATE = 16000
 # Profils, da unterschiedliche TTS-Engines akustisch unterschiedliche "Stimmen" sind.
 HANNAH_SELF_PREFIX = "hannah_self"
 
+# VoiceID names a speaker from a lower score on (its unknown_threshold); below this one the
+# match is too weak to act with that user's rights (#578).
+DEFAULT_TRUST_THRESHOLD = 0.30
+
 
 def is_hannah_self(user_id: str) -> bool:
     """True wenn user_id eines der reservierten Hannah-Eigenstimme-Profile ist."""
@@ -43,8 +48,9 @@ class VoiceID(ABC):
     """Gemeinsame Schnittstelle für Speaker-Identification-Backends."""
 
     @abstractmethod
-    def identify(self, pcm: bytes, sample_rate: int = 16000) -> str:
-        """Erkennt den Sprecher aus rohem PCM. Leerer String = unbekannt/anonym.
+    def identify(self, pcm: bytes, sample_rate: int = 16000) -> tuple[str, bool]:
+        """Erkennt den Sprecher aus rohem PCM, liefert (user_id, trusted). Leere user_id =
+        unbekannt/anonym, trusted=False = der Treffer reicht nicht für die Rechte des Users.
         Nie blockierend — Fehler/Timeouts werden abgefangen und wie "unbekannt" behandelt."""
 
     @abstractmethod
@@ -55,8 +61,8 @@ class VoiceID(ABC):
 class NullVoiceID(VoiceID):
     """Kein VoiceID-Backend konfiguriert — identify() liefert immer anonym."""
 
-    def identify(self, pcm: bytes, sample_rate: int = 16000) -> str:  # pyright: ignore[reportUnusedParameter]
-        return ""
+    def identify(self, pcm: bytes, sample_rate: int = 16000) -> tuple[str, bool]:  # pyright: ignore[reportUnusedParameter]
+        return "", False
 
     def enroll(self, user_id: str, pcm: bytes, sample_rate: int = 16000) -> tuple[bool, str]:  # pyright: ignore[reportUnusedParameter]
         return False, "Kein Voice-ID-Backend konfiguriert."
@@ -69,12 +75,14 @@ class VoiceIDClient(VoiceID):
     POST /enroll    → {"ok": true, "message": ...}
     """
 
-    def __init__(self, base_url: str, timeout: float = 3.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 3.0,
+                 trust_threshold: float = DEFAULT_TRUST_THRESHOLD) -> None:
         self._url = base_url.rstrip("/")
         self._timeout = timeout
+        self._trust_threshold = trust_threshold
         log.info("VoiceID: aktiv → %s", self._url)
 
-    def identify(self, pcm: bytes, sample_rate: int = 16000) -> str:
+    def identify(self, pcm: bytes, sample_rate: int = 16000) -> tuple[str, bool]:
         try:
             resp = requests.post(
                 f"{self._url}/identify",
@@ -86,11 +94,19 @@ class VoiceIDClient(VoiceID):
                 timeout=self._timeout,
             )
             resp.raise_for_status()
-            user_id = resp.json().get("user_id", "")
+            body = resp.json()
+            user_id = body.get("user_id", "")
+            confidence = body.get("confidence")
+            # A service that reports no score keeps the old behaviour.
+            trusted = confidence is None or float(confidence) >= self._trust_threshold
         except Exception as exc:
             log.warning("VoiceID identify fehlgeschlagen: %s", exc)
-            return ""
-        return "" if user_id in ("", "unknown") else user_id
+            return "", False
+        if user_id in ("", "unknown"):
+            return "", False
+        if not trusted and not is_hannah_self(user_id):
+            log.info("VoiceID: weak match for %s (%.4f), guest rights and no memories", user_id, confidence)
+        return user_id, trusted
 
     def enroll(self, user_id: str, pcm: bytes, sample_rate: int = 16000) -> tuple[bool, str]:
         try:
@@ -125,4 +141,7 @@ def load(cfg: dict) -> VoiceID:
         log.warning("VoiceID: enabled=true aber base_url fehlt — NullVoiceID als Fallback")
         return NullVoiceID()
 
-    return VoiceIDClient(base_url=base_url, timeout=float(cfg.get("timeout_sec", 3.0)))
+    return VoiceIDClient(
+        base_url=base_url, timeout=float(cfg.get("timeout_sec", 3.0)),
+        trust_threshold=float(cfg.get("trust_threshold", DEFAULT_TRUST_THRESHOLD)),
+    )

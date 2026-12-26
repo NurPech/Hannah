@@ -74,7 +74,8 @@ tts:
   # Piper ist immer der Fallback wenn ein Cloud-Backend nicht erreichbar ist.
   backend: piper
 
-  # Piper — lokal, kein Internet nötig (auch als Fallback für Cloud-Backends)
+  # Piper — lokal, kein Internet nötig (auch als Fallback für Cloud-Backends).
+  # Eine in den Settings (tts.voices) eingetragene Stimme geht vor "model".
   model: "/home/pi/de_DE-kerstin-low.onnx"   # leer = TTS deaktiviert
   length_scale: 1.0    # Sprechgeschwindigkeit (>1 = langsamer)
   noise_scale: 0.667
@@ -104,10 +105,15 @@ tts:
 
   confirmation_sound: "/home/pi/confirmation.wav"  # leer = synthetisiert
 
+  # Emoji und nicht-lateinische Schriftzeichen vor der Sprachausgabe entfernen.
+  # Für eine Stimme einer anderen Schrift (z.B. Japanisch) auf false setzen.
+  # filter_unspeakable: true
+
 voice_id:
   enabled: false          # true = Speaker-ID aktiv (Core löst Sprecher selbst auf, #210)
   base_url: "http://localhost:8765"   # HTTP-Base-URL des Voice-ID-Diensts (voiceid/)
   timeout_sec: 3.0
+  trust_threshold: 0.30   # a speaker match below this score gets guest rights and no memories
 
 stt:
   model: "base"          # tiny | base | small | medium | large-v3 (lokales Fallback)

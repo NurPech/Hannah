@@ -48,6 +48,11 @@ config.yaml Beispiel:
       - "Ich habe dich nicht verstanden."
       - "Tut mir leid, ich weiß nicht was du meinst."
       - "Es wurden keine Geräte gefunden."
+
+    # Emoji und nicht-lateinische Schriftzeichen vor der Ausgabe entfernen
+    # (Standard: true). Für eine Stimme einer anderen Schrift, z.B. Japanisch, auf
+    # false setzen.
+    filter_unspeakable: true
 """
 
 import abc
@@ -56,7 +61,9 @@ import io
 import logging
 import math
 import os
+import re
 import struct
+import tempfile
 import unicodedata
 import wave
 from pathlib import Path
@@ -81,7 +88,6 @@ _MAX_CACHEABLE_DURATION_S = 4.0
 
 def _strip_ssml_tags(ssml: str) -> str:
     """Entfernt XML-Tags — Fallback wenn Backend kein SSML versteht."""
-    import re
     return re.sub(r"<[^>]+>", "", ssml).strip()
 
 
@@ -101,6 +107,45 @@ def _truncate_for_tts(text: str, max_chars: int = _MAX_TTS_CHARS) -> str:
     truncated = chunk.rsplit(" ", 1)[0] + " …"
     log.warning(f"TTS-Text von {len(text)} auf {len(truncated)} Zeichen gekürzt.")
     return truncated
+
+
+def _is_speakable_char(char: str) -> bool:
+    """Lateinische Buchstaben, Ziffern, Satzzeichen, Leerraum und gängige Einheiten-/
+    Währungszeichen. Alles andere (Emoji, CJK, Kyrillisch, …) kann die Stimme nicht."""
+    code = ord(char)
+    category = unicodedata.category(char)
+    if char in "\n\r\t" or char in "µμΩ":
+        return True
+    if category[0] == "L":
+        # ʼ u.ä. (Lm) sind Apostroph-Ersatz und tragen keinen Skriptnamen
+        return unicodedata.name(char, "").startswith("LATIN") or char in "ªºʼ"
+    if category[0] == "M":
+        return 0x0300 <= code <= 0x036F
+    if category[0] in "NPZ":
+        return code < 0x2460
+    if category == "So":
+        # °, ©, ® sowie ℃, ℉, № — Emoji, Pfeile und Bildzeichen nicht
+        return code < 0x0100 or 0x2100 <= code <= 0x214F
+    if category[0] == "S":
+        return code < 0x2460
+    return False
+
+
+def _remove_unspeakable(text: str) -> str:
+    """Entfernt nicht sprechbare Zeichen (#540) und räumt die Lücken auf. Text ohne
+    solche Zeichen kommt unverändert zurück; bleibt nichts Sprechbares, ist es ""."""
+    normalized = unicodedata.normalize("NFC", text)
+    kept = "".join(c for c in normalized if _is_speakable_char(c))
+    if kept == normalized:
+        return text
+    kept = re.sub(r"\(\s*\)|\[\s*\]", "", kept)
+    kept = re.sub(r"[ \t]{2,}", " ", kept)
+    kept = re.sub(r" +([.,;:!?])(?=\s|$|<)", r"\1", kept)
+    kept = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", kept)
+    kept = re.sub(r"^[\s.,;:!?]+", "", kept).strip()
+    if not any(c.isalnum() for c in _strip_ssml_tags(kept)):
+        return ""
+    return kept
 
 
 # ── Backend-Interface ──────────────────────────────────────────────────────────
@@ -189,6 +234,47 @@ class _PiperBackend(_TTSBackend):
     @property
     def name(self) -> str:
         return "piper"
+
+
+# ── Stimme aus den Settings (#582) ─────────────────────────────────────────────
+
+# Stimmenname = Dateiname ohne Endung, z.B. "de_DE-kerstin-medium". Keine Punkte oder
+# Pfadtrenner: der Name kommt aus der DB und darf das Stimmen-Verzeichnis nicht verlassen.
+_VOICE_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def resolve_piper_voice(cfg: dict, voice, voices_dir: str) -> dict:
+    """TTS-Konfiguration mit der Piper-Stimme aus den Settings (tts.voices["piper"]).
+
+    Ist eine Stimme gesetzt, liegt sie unter voices_dir (fehlt sie, wird sie geladen)
+    und ersetzt "model". Ist keine gesetzt oder nicht verfügbar, kommt cfg unverändert
+    zurück, es gilt also tts.model aus der Konfiguration."""
+    name = voice.strip() if isinstance(voice, str) else ""
+    if not name:
+        return cfg
+    if not _VOICE_NAME_PATTERN.fullmatch(name):
+        log.error(f"Ungültiger Stimmenname '{name}' in den Settings — nutze tts.model.")
+        return cfg
+    model_path = Path(voices_dir) / f"{name}.onnx"
+    if not (model_path.exists() and Path(f"{model_path}.json").exists()):
+        _fetch_voice(model_path)
+    if not (model_path.exists() and Path(f"{model_path}.json").exists()):
+        log.error(f"Piper-Stimme '{name}' nicht verfügbar — nutze tts.model.")
+        return cfg
+    return {**cfg, "model": str(model_path)}
+
+
+def _fetch_voice(model_path: Path):
+    """Lädt eine Stimme erst in ein temporäres Verzeichnis und übernimmt sie nur
+    vollständig — ein abgebrochener Download hinterlässt so keine halbe Modelldatei."""
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=model_path.parent) as tmp:
+        tmp_model = Path(tmp) / model_path.name
+        _PiperBackend._download_voice(tmp_model)
+        files = [tmp_model, Path(f"{tmp_model}.json")]
+        if all(f.exists() for f in files):
+            for f in files:
+                os.replace(f, model_path.parent / f.name)
 
 
 # ── Azure-Backend ──────────────────────────────────────────────────────────────
@@ -301,18 +387,23 @@ class _PollyBackend(_TTSBackend):
 
 def _tts_cache_key(backend: _TTSBackend, cfg: dict) -> str:
     """Verzeichnisname für den Disk-Cache eines Backends (#241) — Sample-Rate ist
-    immer Teil des Keys (verhindert Pitch-Fehler bei Format-Änderungen). Bei Piper
-    zusätzlich die Synthese-Parameter, die die Audio-Ausgabe direkt beeinflussen:
+    immer Teil des Keys (verhindert Pitch-Fehler bei Format-Änderungen). Die Stimme
+    auch (#581): bei Azure/Polly steckt sie im Backend-Namen, bei Piper ist es der
+    Name der Modelldatei. Bei Piper zusätzlich die Synthese-Parameter, die die
+    Audio-Ausgabe direkt beeinflussen:
     ohne die würde ein config.yaml-Änderung (z.B. length_scale) stillschweigend
     stale Audio mit der alten Geschwindigkeit/Tonhöhe weiterservieren."""
     parts = [backend.name, f"{backend.sample_rate}hz"]
     if isinstance(backend, _PiperBackend):
+        parts.append(Path(cfg["model"]).stem)
         parts.append(
             f"ls{cfg.get('length_scale', 1.0)}"
             f"_ns{cfg.get('noise_scale', 0.667)}"
             f"_nw{cfg.get('noise_w', 0.8)}"
             f"_sp{cfg.get('speaker_id', '')}"
         )
+    elif isinstance(backend, _PollyBackend):
+        parts.append(cfg.get("polly_engine", "neural"))
     return "_".join(str(p) for p in parts)
 
 
@@ -376,6 +467,7 @@ class TTS:
     def __init__(self, cfg: dict):
         self._cfg = cfg
         backend_name = cfg.get("backend", "piper")
+        self._filter_unspeakable: bool = cfg.get("filter_unspeakable", True)
 
         # Primäres Backend
         self._primary: Optional[_TTSBackend] = _build_backend(cfg, backend_name)
@@ -451,6 +543,9 @@ class TTS:
 
     # ------------------------------------------------------------------
 
+    def _speakable(self, text: str) -> str:
+        return _remove_unspeakable(text) if self._filter_unspeakable else text
+
     def synthesize(self, text: str) -> Optional[tuple[bytes, int]]:
         """
         Synthetisiert Text zu (raw_pcm, sample_rate).
@@ -460,6 +555,10 @@ class TTS:
         if not self._primary:
             return None
 
+        text = self._speakable(text)
+        if not text:
+            log.info("TTS übersprungen: kein sprechbarer Text übrig.")
+            return None
         text = _truncate_for_tts(text)
 
         # 1. Cache prüfen
@@ -497,6 +596,10 @@ class TTS:
         Kein Disk-Cache (SSML zu variabel für sinnvolles Caching).
         """
         if not self._primary:
+            return None
+        ssml = self._speakable(ssml)
+        if not ssml:
+            log.info("TTS übersprungen: kein sprechbarer Text übrig.")
             return None
         pcm = self._primary.synthesize_ssml(ssml)
         if pcm:

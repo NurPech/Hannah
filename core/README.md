@@ -64,7 +64,12 @@ tts:
   warm_phrases:
     - "Ich habe dich nicht verstanden."
   confirmation_sound: /pfad/pling.wav   # leer = synthetisierter Ton
+  filter_unspeakable: true   # Emoji/nicht-lateinische Zeichen nicht mitsprechen; false für z.B. Japanisch
 ```
+
+#### Stimme wählen
+
+Die Piper-Stimme lässt sich auch ohne Dateipfad setzen: in der WebUI unter Settings → `tts` → `voices` in der Zeile `piper` den Stimmennamen eintragen, z.B. `de_DE-kerstin-medium`, und Core neu starten. Core lädt eine fehlende Stimme selbst herunter und legt sie im Ordner `voices` neben `hannah.db` ab (Docker: `/app/data/voices`). Die eingetragene Stimme geht vor `tts.model`; ist das Feld leer oder die Stimme nicht verfügbar, gilt `tts.model`.
 
 Piper-Modell (deutsch, empfohlen): [`de_DE-kerstin-low`](https://github.com/rhasspy/piper-voices/tree/master/de/de_DE) (~60 MB).
 

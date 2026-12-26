@@ -157,6 +157,12 @@ class TestSeedDefaults:
 
         assert manager.get_settings_dict("version_check") == {"enabled": False}
 
+    def test_seeds_an_empty_tts_voice_so_the_configuration_applies(self, manager):
+        """#582: die Zeile ist da (in der WebUI editierbar), ändert aber von sich aus nichts."""
+        manager.seed_defaults()
+
+        assert manager.get_settings_dict("tts") == {"voices": {"piper": ""}}
+
     def test_idempotent_on_repeated_calls(self, manager):
         manager.seed_defaults()
         manager.seed_defaults()
@@ -167,11 +173,11 @@ class TestSeedDefaults:
         assert manager.get_settings_dict("presence") == DEFAULT_PRESENCE_SETTINGS
         assert manager.get_settings_dict("syslog") == DEFAULT_SYSLOG_SETTINGS
         assert manager.get_settings_dict("version_check") == DEFAULT_VERSION_CHECK_SETTINGS
-        # + llm.system_prompt
+        # + llm.system_prompt und tts.voices
         assert len(manager.get_settings()) == (
             len(DEFAULT_NLU_SETTINGS) + len(DEFAULT_AUTOMATION_WORDS)
             + len(DEFAULT_VOICE_ENROLLMENT_SETTINGS) + len(DEFAULT_PRESENCE_SETTINGS)
-            + len(DEFAULT_SYSLOG_SETTINGS) + len(DEFAULT_VERSION_CHECK_SETTINGS) + 1
+            + len(DEFAULT_SYSLOG_SETTINGS) + len(DEFAULT_VERSION_CHECK_SETTINGS) + 2
         )
 
 

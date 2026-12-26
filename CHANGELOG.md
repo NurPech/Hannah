@@ -4,6 +4,22 @@
     ## **WORK IN PROGRESS**
 -->
 
+## 0.110.0 (2026-12-26)
+### Hannah Core
+
+* Added: the Piper voice can now be chosen by its name, without a file path: in the WebUI under Settings, `tts`, `voices`, row `piper` (for example `de_DE-kerstin-medium`), then restart Core. Core downloads a missing voice from HuggingFace and keeps it in the folder `voices` next to `hannah.db`. The entry takes precedence over `tts.model`. It is empty by default, so existing installations keep their voice without any change (Refs #582)
+
+## 0.109.1 (2026-12-26)
+### Hannah Core
+
+* Changed: emoji and characters of non-Latin scripts (for example Chinese characters, which some language models mix into their answers) are now removed before a text is spoken. The written answer, for example in Telegram, stays as it is. If nothing is left to say, nothing is played. If your voice speaks another script, for example Japanese, set `tts.filter_unspeakable: false` in config.yaml (Refs #540)
+* Fixed: after changing the Piper voice (`tts.model`), sentences that were already in the speech cache were still played in the old voice. The cache is now kept per voice (for Amazon Polly also per engine). Short sentences are synthesized once more after the update, and the old cache directories below `tts.cache_dir` are no longer used and can be deleted (Refs #581)
+
+## 0.109.0 (2026-12-24)
+### Hannah Core
+
+* Changed: a weak speaker recognition no longer gives the rights of that user. Below a score of 0.30 (new setting `voice_id.trust_threshold` in config.yaml) the speaker gets guest rights and the language model does not see the user's memories, so a voice from a TV or a video can do less in your name. Timers, alarms and messages are still assigned to the recognised user. If a command of yours is refused now and then, lower the value (0.25 is the old behaviour) (Refs #578)
+* Changed: speech that a satellite picks up from a TV, a video or the radio is now ignored more often. The language model is told what overheard speech sounds like, it is asked for the first sentence after the wake word too, not only during a conversation, and it is asked on its own, because behind the large assistant prompt it often answered instead of judging. Utterances of up to three words are never ignored. A spoken conversation with Hannah answers a few seconds later than before. Device commands work as before, an answer to a question of Hannah is never ignored, and written messages are always answered. Not everything is caught: a line of a film that could just as well be said to Hannah still gets an answer (Refs #577)
 
 ## 0.108.0 (2026-12-23)
 ### Satellite Firmware

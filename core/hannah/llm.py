@@ -99,16 +99,23 @@ def _ns_to_ms(value) -> int | None:
 
 
 DEFAULT_FALLBACK = "Das kann ich leider nicht beantworten."
+# Satellites pick up TV, videos and radio, so the prompt names them (#576). Commands and direct
+# questions come first, otherwise the model also drops what was meant for Hannah.
 CLASSIFY_PROMPT = (
+    "Du bist Hannah, ein Sprachassistent in einer Wohnung. Dein Mikrofon nimmt oft versehentlich auf, was "
+    "im Raum läuft: Fernseher, Videos, Radio, Podcasts, Gespräche anderer.\n"
     "Antworte ausschließlich mit COMMAND, SMALLTALK oder NOT_ADDRESSED — kein anderes Wort.\n"
-    "COMMAND: der Nutzer will ein Gerät steuern ODER nach dem Status von Geräten oder Sensoren fragen "
-    "(z.B. Licht, Heizung, Steckdose, Musik, Temperatur, Rolladen — auch Statusabfragen wie 'Welche Lichter sind an?').\n"
-    "SMALLTALK: alles andere, das erkennbar an dich (Hannah) gerichtet ist (Konversation, Witze, "
-    "persönliche Themen, allgemeine Wissensfragen, Wetter, ...).\n"
-    "NOT_ADDRESSED: die Äußerung ist erkennbar NICHT an dich gerichtet — z.B. ein Gespräch zwischen "
-    "anwesenden Personen, das zufällig aufgenommen wurde, weil dein Mikrofon nach einer vorherigen "
-    "Antwort kurz offen blieb. Falls ein Gesprächsverlauf mitgeschickt wird, nutze ihn, um zu beurteilen, "
-    "ob die neue Äußerung den Dialog mit dir fortsetzt oder thematisch/adressatisch davon abbricht."
+    "Prüfe in dieser Reihenfolge:\n"
+    "1. COMMAND: ein kurzer Befehl an ein Gerät, auch nur Gerät und Aktion ohne Verb, oder eine Frage nach "
+    "dem Status von Geräten oder Sensoren.\n"
+    "2. SMALLTALK: eine vollständige, direkte Frage oder Bitte (auch Wissensfragen und ernste Themen), eine "
+    "Begrüßung, ein kurzer Satz, in dem jemand dir etwas über sich erzählt, oder eine Antwort auf das, was du "
+    "zuletzt gesagt hast.\n"
+    "3. NOT_ADDRESSED: alles, was nach Mitgehörtem klingt: Erzähl-, Nachrichten-, Doku- oder Werbeton; Bericht "
+    "über fremde Personen oder Ereignisse ohne Frage an dich; Anrede anderer Personen oder eines Publikums; "
+    "der Satz beginnt oder endet mitten im Gedanken; wirres Deutsch.\n"
+    "Falls ein Gesprächsverlauf mitgeschickt wird, nutze ihn, um zu beurteilen, ob die neue Äußerung den "
+    "Dialog mit dir fortsetzt."
 )
 
 
@@ -125,6 +132,27 @@ def parse_classification(raw: str | None) -> str:
     if "COMMAND" in result:
         return "COMMAND"
     return "SMALLTALK"
+
+
+# Up to this many words a recording is never dropped: "Hallo.", "Ja, bitte." or "Leiser." look like
+# fragments to a small model, and overheard speech is hardly ever that short.
+SHORT_UTTERANCE_WORDS = 3
+
+
+def is_short_utterance(text: str) -> bool:
+    return len(text.split()) <= SHORT_UTTERANCE_WORDS
+
+
+def resolve_addressee(verdict: str, text: str, *, device_command: bool, satellite: bool) -> str:
+    """Corrects a classifier verdict with what Core knows better than a small model (#576).
+
+    A device command recognised by the NLU always wins (#434). Only a satellite can overhear
+    something: a written message is always addressed to Hannah, and so is a short utterance."""
+    if verdict != "COMMAND" and device_command:
+        return "COMMAND"
+    if verdict == "NOT_ADDRESSED" and (not satellite or is_short_utterance(text)):
+        return "SMALLTALK"
+    return verdict
 
 
 class LLMClient(ABC):

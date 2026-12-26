@@ -139,6 +139,11 @@ DEFAULT_VERSION_CHECK_SETTINGS: dict = {
     "notify_after_h": 24,
 }
 
+# Stimme je TTS-Backend (#582). Leer = es gilt die Konfiguration (tts.model).
+DEFAULT_TTS_SETTINGS: dict = {
+    "voices": {"piper": ""},
+}
+
 
 class SettingsManager:
     def __init__(self, db: Callable):
@@ -223,6 +228,10 @@ class SettingsManager:
         if not self.get_settings_dict("version_check"):
             cat = self.ensure_category("version_check")
             for name, value in DEFAULT_VERSION_CHECK_SETTINGS.items():
+                self.create_setting(cat, name, value)
+        if not self.get_settings_dict("tts"):
+            cat = self.ensure_category("tts")
+            for name, value in DEFAULT_TTS_SETTINGS.items():
                 self.create_setting(cat, name, value)
 
     def run_data_migrations(self) -> None:

@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 from hannah_proto.v2 import hannah_pb2 as pb
 
 from hannah.iobroker import GUEST_TRUST_LEVEL, TRUST_DENIED_TEXT, TrustLevelDenied, _camel_to_words
-from hannah.llm import CLASSIFY_PROMPT, parse_classification
 from hannah.log_shipping import TRANSCRIPT
 from hannah.nlu_devices import categories_of
 from hannah.typed_devices import BOOL_KINDS, TEXT_KINDS, DeviceRegistry, Slot, TypedDevice
@@ -75,10 +74,6 @@ def _same_word(a: str, b: str) -> bool:
 def _mentions(candidates: list[str], spoken: list[str]) -> bool:
     return any(_same_word(c, s) for c in candidates for s in spoken)
 
-
-# Letzte Nachricht des Classifier-Aufrufs (#407). Dieselben Kriterien wie CLASSIFY_PROMPT, nur
-# als Anweisung hinter dem Prompt-Anfang des Agents statt als eigener System-Prompt.
-_CLASSIFY_INSTRUCTION = "[Anweisung an dich, keine Äußerung des Nutzers] Ruf KEIN Tool auf.\n" + CLASSIFY_PROMPT
 
 C = pb.DeviceClass
 K = pb.SlotKind
@@ -342,8 +337,7 @@ class ToolAgent:
     @staticmethod
     def _messages(text: str, system_prompt: str, history: list[dict] | None) -> list[dict]:
         """Die Nachrichten eines Agent-Aufrufs: System-Prompt plus Tool-Regeln, Historie, Nutzertext.
-        run() und classify() bauen sie gleich auf, damit Ollama den Anfang des Prompts aus dem
-        Cache nimmt (#407). Datum und Uhrzeit hängen deshalb am Ende der letzten Nachricht und
+        Ollama nimmt einen gleichbleibenden Anfang des Prompts aus dem Cache (#407). Datum und Uhrzeit hängen deshalb am Ende der letzten Nachricht und
         nicht im System-Prompt: Ein Text, der sich jede Minute ändert, würde sonst alles dahinter
         (Tools, Historie) aus dem Cache werfen."""
         _now = datetime.datetime.now()
@@ -373,24 +367,6 @@ class ToolAgent:
             messages.extend(history)
         messages.append({"role": "user", "content": text + _NOW_NOTE})
         return messages
-
-    def classify(self, text: str, system_prompt: str = "", history: list[dict] | None = None) -> str:
-        """Wie LLMClient.classify ("COMMAND" / "SMALLTALK" / "NOT_ADDRESSED"), aber mit demselben
-        Prompt-Anfang wie run() (#407): gleiche System-Nachricht, gleiche Tools, gleiche Historie;
-        die Klassifizier-Anweisung hängt als letzte Nachricht dahinter. Ollama merkt sich nur den
-        Anfang des zuletzt gelesenen Prompts, ein eigener Classifier-Prompt würde ihn bei jedem
-        Wechsel zwischen Classifier und Agent wegwerfen und den großen Agent-Prompt jedes Mal
-        neu einlesen lassen. Ein LLM ohne Function-Calling nimmt den alten Classifier-Weg."""
-        if not self._llm.supports_tools:
-            return self._llm.classify(text, history=history)
-        messages = self._messages(text, system_prompt, history)
-        messages.append({"role": "user", "content": _CLASSIFY_INSTRUCTION})
-        response = self._llm.chat_with_tools(messages, self._tools)
-        if response.get("error"):
-            return parse_classification(None)
-        if response.get("tool_calls"):
-            return "COMMAND"  # wollte ein Tool nutzen, also geht es um Geräte
-        return parse_classification(response.get("content"))
 
     def run(
         self,
