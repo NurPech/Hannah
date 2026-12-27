@@ -127,6 +127,10 @@ def _normalize(s: str) -> str:
     return re.sub(r"[AaOoUu]e", lambda m: _UMLAUT_MAP.get(m.group(), m.group()), s)
 
 
+# Gleiche Grenze wie im Timer Service, ab der er einen Timer nicht mehr zustellt.
+_DELAY_OVERDUE_SECS = 300
+
+
 class TriggerEngine:
     def __init__(
         self,
@@ -184,6 +188,8 @@ class TriggerEngine:
         self._last_fired_date: dict[str, date] = {}
         # Laufende Delay-Timer: {trigger_id: timer_id} — in-memory, per reconcile nach Restart befüllt
         self._delay_timers: dict[str, str] = {}
+        # Fälligkeit dazu: {trigger_id: fire_at}
+        self._delay_due: dict[str, float] = {}
 
         self._lock = threading.Lock()
         self._load_state_cache()
@@ -251,6 +257,7 @@ class TriggerEngine:
                 log.info(f"Reconcile: Trigger '{trigger_id}' Bedingung noch erfüllt → Timer wiederherstellen")
                 with self._lock:
                     self._delay_timers[trigger_id] = timer_id
+                    self._delay_due[trigger_id] = info.fire_at
             else:
                 log.info(f"Reconcile: Trigger '{trigger_id}' Bedingung nicht mehr erfüllt → Timer canceln")
                 if self._cancel_timer_fn:
@@ -649,7 +656,10 @@ class TriggerEngine:
             return
 
         with self._lock:
-            if tid in self._delay_timers:
+            # Ein lange überfälliger Timer wurde nie zugestellt (der Timer Service verwirft
+            # ihn) und darf den Trigger nicht blockieren (#586).
+            overdue = time.time() - self._delay_due.get(tid, float("inf")) > _DELAY_OVERDUE_SECS
+            if tid in self._delay_timers and not overdue:
                 log.debug(f"Trigger '{tid}': Delay-Timer läuft bereits, übersprungen.")
                 return
 
@@ -665,6 +675,7 @@ class TriggerEngine:
 
         with self._lock:
             self._delay_timers[tid] = timer_id
+            self._delay_due[tid] = fire_at
 
     def _cancel_delay(self, trigger_id: str) -> None:
         """Cancelt einen laufenden Delay-Timer (cancel_when erfüllt)."""

@@ -559,3 +559,21 @@ class TestSeedFromSnapshot:
         with open(cache_path, encoding="utf-8") as f:
             data = json.load(f)
         assert data == {"s1": True, "s2": 42}
+
+
+class TestOverdueDelayTimer:
+    """Ein nie zugestellter Delay-Timer darf den Trigger nicht dauerhaft blockieren (#586)."""
+
+    @pytest.mark.parametrize("elapsed, expected_timers", [(60, 1), (10_000, 2)])
+    def test_only_an_overdue_timer_is_replaced(self, engine, monkeypatch, elapsed, expected_timers):
+        scheduled = []
+        engine._schedule_timer_fn = lambda *args: scheduled.append(args)
+        now = [1_000_000.0]
+        monkeypatch.setattr(trigger_engine_module.time, "time", lambda: now[0])
+        trigger = {"id": "t1", "for": "10s"}
+
+        engine._schedule_delay(trigger, "all")
+        now[0] += elapsed
+        engine._schedule_delay(trigger, "all")
+
+        assert len(scheduled) == expected_timers

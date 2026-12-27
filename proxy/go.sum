@@ -6,6 +6,8 @@ github.com/NurPech/hannah-proto-go/v5 v5.5.0 h1:FP+u2I83p4zq41Dmb+AOho1fQ6pOTIT8
 github.com/NurPech/hannah-proto-go/v5 v5.5.0/go.mod h1:vEstl0T0uf00iVu6Pi0s8gExwzpvAnOwCK+UvAsBAxQ=
 github.com/NurPech/hannah-proto-go/v5 v5.6.0 h1:uAwccDkVNK6mbAE3gKxi8iN3ZX7hIFJOXUsUxuxNBqY=
 github.com/NurPech/hannah-proto-go/v5 v5.6.0/go.mod h1:BT6HmsA2LM+DaxpsLNyxIgDYtdKNAMEcIWeH/x2O0ac=
+github.com/NurPech/hannah-proto-go/v5 v5.7.0 h1:U+gNjcZIFojWLxKvYq/1BWvEBblphKzwEl2PkBaM+q0=
+github.com/NurPech/hannah-proto-go/v5 v5.7.0/go.mod h1:BDedck6Md24OQpKFtKEWkC/29mw5lo0NER/qnAO9eXE=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=

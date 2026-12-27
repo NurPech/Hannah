@@ -2457,7 +2457,6 @@ def main():
         _touch_activity(device_id)
 
     def _on_agent_device_snapshot(devices):
-        nonlocal _iobroker_ready
         iobroker.handle_device_snapshot(devices)
         try:
             legacy_devices.load_snapshot(typed_devices, devices)
@@ -2473,6 +2472,16 @@ def main():
         # Raum-Lebenszyklus läuft ausschließlich über _on_agent_room_snapshot() (siehe
         # dort), das den vollständigen, geräteunabhängigen enum.rooms.*-Katalog bekommt (#134).
         nlu._rooms = _nlu_rooms()
+        _mark_iobroker_ready()
+
+    def _on_agent_typed_snapshot(devices):
+        typed_devices.handle_typed_snapshot(devices)
+        _mark_iobroker_ready()
+
+    def _mark_iobroker_ready():
+        # Ein Snapshot beider API-Generationen zählt: ohne TimerReady stellt der
+        # Timer Service keinen abgelaufenen Timer zu (#586).
+        nonlocal _iobroker_ready
         _iobroker_ready = True
         grpc_servicer.timer_send_ready()
         grpc_servicer.timer_list_request()
@@ -2564,7 +2573,7 @@ def main():
         on_agent_set_resident=_on_agent_set_resident,
         on_agent_satellite_control=_on_agent_satellite_control,
         on_agent_device_snapshot=_on_agent_device_snapshot,
-        on_agent_typed_snapshot=typed_devices.handle_typed_snapshot,
+        on_agent_typed_snapshot=_on_agent_typed_snapshot,
         on_agent_slot_update=_on_agent_slot_update,
         on_agent_device_availability=typed_devices.handle_device_availability,
         on_agent_send_residents=_on_agent_send_residents,

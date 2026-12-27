@@ -4,6 +4,16 @@
     ## **WORK IN PROGRESS**
 -->
 
+
+## 0.110.1 (2026-12-27)
+### Hannah Core
+
+* Fixed: timers were confirmed but never announced, and delayed trigger actions (`for`) never ran, when the ioBroker adapter uses the `hannah.v2` API. Update the Timer Service first: an older one delivers all timers that piled up at once, including old trigger actions (Refs #586)
+
+### Hannah Proxy
+
+* Changed: updated the Go library `hannah-proto-go` (v5.6.0 → v5.7.0) that the Proxy is built with
+
 ## 0.110.0 (2026-12-26)
 ### Hannah Core
 
