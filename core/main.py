@@ -44,6 +44,7 @@ from hannah.grpc_server import GrpcServer, HannahServicer, make_car_parked_event
 from hannah.iobroker import GUEST_TRUST_LEVEL, TRUST_DENIED_TEXT, IoBrokerClient
 from hannah import legacy_devices
 from hannah import device_answers, nlu_devices
+from hannah.dnd import dnd_control_targets, global_dnd_targets
 from hannah.device_control import DeviceController
 from hannah.typed_devices import DeviceRegistry
 from hannah.mqtt_handler import MQTTHandler
@@ -66,6 +67,7 @@ from hannah.weather import WeatherCache
 from hannah.trigger_engine import TriggerEngine
 from hannah.ble_location import BleLocationEngine, BleTag
 from hannah.alarms import AlarmManager, format_duration
+from hannah.ask_chime import ASSET_ID as ASK_CHIME_ASSET_ID, AskChime
 from hannah.messages import MessageManager
 from hannah.outdated_components import OutdatedComponentNotifier
 from hannah.pending_updates import PendingUpdateNotifier
@@ -75,7 +77,7 @@ from hannah_grpc import identity as hannah_identity
 # Asset-IDs, die Core per play_asset anfordern könnte (#170) — Grundlage für die
 # Relevanzliste, die hannah_asset auf dem Satelliten reaktiv statt blind alles im
 # Manifest lädt. Core braucht dafür nicht das satellite-Namespace-Manifest zu lesen.
-RELEVANT_ASSET_IDS = ["alarm_ring", "timer_jingle", "message_chime"]
+RELEVANT_ASSET_IDS = ["alarm_ring", "timer_jingle", "message_chime", ASK_CHIME_ASSET_ID]
 
 # TimeQuery/DateQuery: rein regelbasiert aus datetime, kein LLM nötig
 _WEEKDAYS_DE = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
@@ -1439,7 +1441,7 @@ def main():
 
     def _send_audio(target: str, pcm: bytes, rate: int, label: str = ""):
         """Sendet PCM an einen Satelliten."""
-        if grpc_servicer.has_proxy():
+        if grpc_servicer.routes_to_proxy(target):
             grpc_servicer.stream_audio_to_proxy(target, pcm, rate)
             log.info(f"{label}Announcement → {target} (via Proxy, streamed)")
         else:
@@ -1602,10 +1604,12 @@ def main():
     def _apply_global_dnd(active: bool):
         """Setzt DND auf allen bekannten Satelliten und publiziert den globalen State."""
         all_devices = {**udp_server.registered_devices(), **grpc_servicer.proxy_satellites()}
-        for device in _resolve_targets("all"):
+        for device in global_dnd_targets(active, _resolve_targets("all"), _device_dnd):
             _device_dnd[device] = active
             mqtt_handler.publish_dnd_state(device, active)
-            grpc_servicer.agent_satellite_update(device, all_devices.get(device, ""), "", True, dnd=active)
+            # Offline satellites get no adapter update: it would report them as online.
+            if device in all_devices:
+                grpc_servicer.agent_satellite_update(device, all_devices[device], "", True, dnd=active)
         log.info(f"Globales DND: {active}")
 
     def _apply_global_mute(active: bool):
@@ -1696,9 +1700,22 @@ def main():
         reset_playback_done_fn=mqtt_handler.reset_playback_done,
         wait_playback_done_fn=mqtt_handler.wait_for_playback_done,
     )
-    mqtt_handler.set_play_asset_result_handler(
-        lambda device, asset_id, ok: alarm_manager.on_play_result(device, asset_id, ok)
+    ask_chime = AskChime(
+        play_asset_fn=mqtt_handler.publish_play_asset,
+        reset_playback_done_fn=mqtt_handler.reset_playback_done,
+        wait_playback_done_fn=mqtt_handler.wait_for_playback_done,
+        end_wait_fn=mqtt_handler.signal_playback_done,
+        is_busy_fn=mqtt_handler.is_busy,
+        mark_busy_fn=mqtt_handler.mark_busy,
+        clear_busy_fn=mqtt_handler.clear_busy,
+        is_dnd_fn=lambda device: bool(_device_dnd.get(device)),
     )
+
+    def _on_play_asset_result(device: str, asset_id: str, ok: bool) -> None:
+        alarm_manager.on_play_result(device, asset_id, ok)
+        ask_chime.on_play_result(device, asset_id, ok)
+
+    mqtt_handler.set_play_asset_result_handler(_on_play_asset_result)
 
     # Messages (#234): Signalton + gelbes LED gehen nur an die eigenen Satelliten
     # des Users (owner_user_id), kein Broadcast wie bei Notify/Announce.
@@ -1852,14 +1869,18 @@ def main():
 
     def _ask_fn(room: str, question: str, callback: Callable[[str], None]) -> None:
         targets = _resolve_targets(room)
-        process_announcement(room, question)
 
         def _on_timeout():
             with _pending_lock:
                 _pending_questions.pop(room, None)
             log.info(f"Pending-Frage für Raum '{room}' abgelaufen (keine Antwort in 60s).")
 
-        def _open_mics_when_ready():
+        def _ask_and_open_mics():
+            # Gong vor der Frage (#587) — im Thread, damit der Aufrufer nicht wartet.
+            if tts.enabled:
+                ask_chime.play(targets)
+            process_announcement(room, question)
+
             # Mic erst öffnen, wenn die Frage wirklich fertig abgespielt ist (#306) —
             # sonst hört der Satellit sich noch selbst reden. 60s-Antwort-Timeout
             # startet bewusst erst ab hier, nicht schon beim Senden der Frage.
@@ -1875,7 +1896,7 @@ def main():
                 _pending_questions[room] = (callback, timer)
             timer.start()
 
-        threading.Thread(target=_open_mics_when_ready, daemon=True, name="ask-mic-open").start()
+        threading.Thread(target=_ask_and_open_mics, daemon=True, name="ask-mic-open").start()
 
     # Voice-Enrollment-Dialog (hannah#8): eigener, Audio-basierter Turn-Taking-Mechanismus,
     # bewusst getrennt von _pending_questions oben (Transkript-basiert, für Trigger-Engine-
@@ -2298,10 +2319,13 @@ def main():
                 _device_mute[d] = bool(value)
                 mqtt_handler.publish_mute_set(d, bool(value))
         elif key == "dnd":
+            targets = dnd_control_targets(device_id, targets)
             for d in targets:
                 _device_dnd[d] = bool(value)
                 mqtt_handler.publish_dnd_state(d, bool(value))
-                grpc_servicer.agent_satellite_update(d, all_devices.get(d, ""), "", True, dnd=bool(value))
+                # Offline satellites get no adapter update: it would report them as online.
+                if d in all_devices:
+                    grpc_servicer.agent_satellite_update(d, all_devices[d], "", True, dnd=bool(value))
         elif key == "volume":
             for d in targets:
                 _device_volume[d] = int(value)

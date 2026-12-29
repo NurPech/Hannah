@@ -4,6 +4,21 @@
     ## **WORK IN PROGRESS**
 -->
 
+## 0.111.2 (2026-12-29)
+### Hannah Core
+
+* Fixed: with several proxies connected, spoken answers and announcements now go only to the proxy of the satellite, and a proxy that disconnects takes only its own satellites offline (Refs #592)
+* Changed: Core switches off its own UDP server only for a proxy that reports a UDP address; other proxies leave it running (Refs #591)
+
+## 0.111.1 (2026-12-28)
+### Hannah Core
+
+* Fixed: switching Do-Not-Disturb off (or on) while a satellite was not connected had no effect on it, so it could stay silent for announcements and notifications afterwards (Refs #589)
+
+## 0.111.0 (2026-12-28)
+### Hannah Core
+
+* Added: a short chime now precedes a question that Hannah asks on her own (`ask` from ioBroker, or a trigger with a question). Upload a sound with the asset key `ask` in the namespace `satellite` to use it; without it the question is asked as before (Refs #587)
 
 ## 0.110.1 (2026-12-27)
 ### Hannah Core

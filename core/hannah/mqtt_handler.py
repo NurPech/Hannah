@@ -230,6 +230,12 @@ class MQTTHandler:
         with self._playback_done_lock:
             self._playback_done_events.setdefault(device, threading.Event()).clear()
 
+    def signal_playback_done(self, device: str):
+        """Beendet ein laufendes wait_for_playback_done — beim Ack des Satelliten, oder
+        wenn feststeht, dass keines kommen wird."""
+        with self._playback_done_lock:
+            self._playback_done_events.setdefault(device, threading.Event()).set()
+
     def wait_for_playback_done(self, device: str, timeout: float) -> bool:
         """Blockiert bis der Satellit `playback_done` meldet oder timeout abläuft.
         False = kein Ack angekommen (z.B. ältere Firmware ohne Publish) — Aufrufer
@@ -447,9 +453,7 @@ class MQTTHandler:
         if topic.startswith("hannah/satellite/") and topic.endswith("/playback_done"):
             parts = topic.split("/")
             if len(parts) == 4:
-                device = parts[2]
-                with self._playback_done_lock:
-                    self._playback_done_events.setdefault(device, threading.Event()).set()
+                self.signal_playback_done(parts[2])
             return
 
         if topic.startswith("hannah/satellite/") and topic.endswith("/play_asset/result"):

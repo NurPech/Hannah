@@ -7,7 +7,7 @@ import time
 
 import pytest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import patch, MagicMock, call
 
 from werkzeug.security import generate_password_hash
 
@@ -23,6 +23,8 @@ from hannah_proto.v1.hannah_pb2 import AgentDevice, AgentStateValue
 from hannah_proto.v2.hannah_pb2 import AgentResident, AgentRoom, SatelliteRegistration, ResidentType, LinkAccountRequest, ProxyHeartbeat, CreateGroupRequest, UpdateGroupRequest, DeleteGroupRequest, SetGroupSatellitesRequest, SetSatelliteRoomRequest, SetSatelliteDisplayNameRequest, SetSatelliteOwnerRequest, SetSatelliteSmalltalkFollowupRequest, SetSatelliteLedBrightnessRequest, DeleteSatelliteRequest, AnnounceRequest, LoginRequest, CreateTriggerRequest, UpdateTriggerRequest, DeleteTriggerRequest, CreateAlarmRequest, UpdateAlarmRequest, DeleteAlarmRequest, UpdateConfigRequest, SettingUpdate, CreateBleTagRequest, UpdateBleTagRequest, DeleteBleTagRequest, CreateCarRequest, UpdateCarRequest, DeleteCarRequest, CreatePresenceSourceRequest, UpdatePresenceSourceRequest, DeletePresenceSourceRequest, CreateUserRequest, UpdateUserRequest, DeleteUserRequest, GetTimersRequest, DeleteTimerRequest, TimerInfo, TimerListResponse, AgentWeatherUpdate, WeatherCurrentData, ListActivityLogRequest, StreamActivityAudioRequest, CaptureCommand, StartVoiceEnrollmentRequest
 from hannah.satellite_manager import SatellitePermissionError
 from hannah.grpc_interceptors import CallerIdentity
+
+from hannah import grpc_server
 
 def _make_server(user_manager=None,satellite_manager=None,handle_text=None,handle_voice=None,get_satellites=None,get_car_state=None,announce=None,notificate=None,on_agent_device_snapshot=None,on_agent_send_residents=None,on_agent_room_snapshot=None,on_weather_update=None,on_satellite_change=None,resolve_satellite_room=None,upsert_satellite=None,get_rooms=None,get_groups=None,create_group=None,update_group=None,delete_group=None,set_group_satellites=None,get_db_satellites=None,set_satellite_room=None,set_satellite_display_name=None,set_satellite_owner=None,get_trigger_records=None,create_trigger=None,update_trigger=None,delete_trigger=None,get_alarm_records=None,create_alarm=None,update_alarm=None,delete_alarm=None,get_categories=None,get_settings_records=None,update_setting_value=None,get_ble_tag_records=None,create_ble_tag=None,update_ble_tag=None,delete_ble_tag=None,get_car_records=None,create_car=None,update_car=None,delete_car=None,get_presence_source_records=None,create_presence_source=None,update_presence_source=None,delete_presence_source=None,get_residents=None,on_led_brightness=None):
     return HannahServicer(
@@ -2142,3 +2144,95 @@ class TestSatelliteRoomFollowsAssignment:
         servicer.agent_satellite_update.assert_called_once_with(
             "wz-sat", "buero", "192.168.1.50", True, display_name="W",
         )
+
+
+class _ProxyContext:
+    """A call of one proxy instance, identified the way hannah-grpc-lib does it."""
+
+    def __init__(self, instance):
+        self._metadata = (("x-component", "proxy"), ("x-component-id", instance)) if instance else ()
+
+    def invocation_metadata(self):
+        return self._metadata
+
+
+class TestSeveralProxies:
+    """#591/#592: only a proxy with a UDP address replaces Core's UDP server, and every
+    satellite belongs to the proxy instance that reported it."""
+
+    def _servicer(self, **kwargs):
+        servicer = _make_server(resolve_satellite_room=lambda _d: "wohnzimmer", **kwargs)
+        servicer._disable_udp = MagicMock()
+        servicer._enable_udp = MagicMock()
+        servicer._on_proxy_discovery = MagicMock()
+        return servicer
+
+    def _open(self, servicer, instance, udp):
+        stream = grpc_server._ProxyStream(grpc_server._caller_of(_ProxyContext(instance)))
+        servicer._proxy_streams.append(stream)
+        if udp:
+            servicer._proxy_takes_over_udp(stream)
+        return stream
+
+    def _register(self, servicer, device, instance):
+        servicer.NotifySatelliteRegistered(SatelliteRegistration(device_id=device), _ProxyContext(instance))
+
+    def test_a_heartbeat_without_udp_address_leaves_udp_alone(self):
+        servicer = self._servicer()
+
+        replies = list(servicer.RegisterProxy(iter([ProxyHeartbeat(proxy_id="gw")]), _OneHeartbeatContext()))
+
+        assert replies[0].ack.udp_disabled is False
+        servicer._disable_udp.assert_not_called()
+        servicer._on_proxy_discovery.assert_not_called()
+
+    def test_a_heartbeat_with_udp_address_disables_udp(self):
+        servicer = self._servicer()
+        heartbeat = ProxyHeartbeat(proxy_id="p", udp_host="192.168.1.2", udp_port=7775)
+
+        replies = list(servicer.RegisterProxy(iter([heartbeat]), _OneHeartbeatContext()))
+
+        assert replies[0].ack.udp_disabled is True
+        servicer._disable_udp.assert_called_once_with()
+        servicer._on_proxy_discovery.assert_called_once_with("192.168.1.2", 7775)
+
+    def test_audio_goes_only_to_the_proxy_of_the_satellite(self):
+        servicer = self._servicer()
+        a, b = self._open(servicer, "a", True), self._open(servicer, "b", False)
+        self._register(servicer, "sat-b", "b")
+
+        servicer.stream_audio_to_proxy("sat-b", b"\x00\x00", 16000)
+
+        assert a.q.empty() and b.q.qsize() == 1
+
+    def test_native_satellite_stays_on_udp_next_to_a_proxy_without_udp(self):
+        servicer = self._servicer()
+        self._open(servicer, "gw", False)
+        self._register(servicer, "esphome-sat", "gw")
+
+        assert servicer.routes_to_proxy("esphome-sat")
+        assert not servicer.routes_to_proxy("native-sat")
+
+    def test_a_proxy_that_leaves_takes_only_its_own_satellites(self):
+        on_change = MagicMock()
+        servicer = self._servicer(on_satellite_change=on_change)
+        a = self._open(servicer, "a", True)
+        self._open(servicer, "b", False)
+        self._register(servicer, "sat-a", "a")
+        self._register(servicer, "sat-b", "b")
+
+        with patch.object(grpc_server.threading, "Timer"):
+            servicer._proxy_stream_closed(a)
+        servicer._drop_orphaned_satellites("a")
+
+        assert servicer.proxy_satellites() == {"sat-b": "wohnzimmer"}
+
+    def test_gone_from_the_previous_proxy_is_ignored(self):
+        servicer = self._servicer()
+        self._register(servicer, "sat", "a")
+        self._register(servicer, "sat", "b")
+
+        servicer.NotifySatelliteGone(SatelliteRegistration(device_id="sat"), _ProxyContext("a"))
+
+        assert servicer.proxy_satellites() == {"sat": "wohnzimmer"}
+

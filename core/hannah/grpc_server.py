@@ -48,6 +48,23 @@ _KNOWN_PROVIDERS = {"residents", "telegram", "entra", "chat", "webchat"}
 # and forth (#140).
 _PROXY_REVERT_GRACE_SECONDS = 10
 
+
+class _ProxyStream:
+    """One open RegisterProxy stream."""
+
+    def __init__(self, caller):
+        self.q: queue.Queue = queue.Queue()
+        self.caller = caller
+        # Random per proxy process, None for a proxy that sends no caller metadata
+        self.instance = (caller.instance_id if caller else "") or None
+        # True once a heartbeat carried a UDP address: only such a proxy replaces Core's UDP server
+        self.serves_udp = False
+
+
+def _caller_of(context):
+    metadata = getattr(context, "invocation_metadata", None)
+    return read_caller(dict(metadata() or ())) if metadata else None
+
 # ------------------------------------------------------------------
 # Event subscriber (one per connected SubscribeEvents call)
 
@@ -416,10 +433,15 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
         self._proxy_satellites: dict[str, dict] = {}
         self._proxy_sat_lock = threading.Lock()
 
-        # Per-connection command queues for active proxy streams
-        self._proxy_queues: list[queue.Queue] = []
+        # Which proxy instance reported each satellite: {device_id: instance_id}. Runtime only.
+        # Guarded by _proxy_sat_lock.
+        self._satellite_proxy: dict[str, str] = {}
+
+        # Active proxy streams
+        self._proxy_streams: list[_ProxyStream] = []
         self._proxy_lock = threading.Lock()
         self._proxy_revert_timer: Optional[threading.Timer] = None
+        self._proxy_gone_timers: dict[str, threading.Timer] = {}
 
         # Per-connection command queues for active agent streams
         self._agent_sessions: list = []  # _V2AgentSession | grpc_v1.V1AgentSession
@@ -463,10 +485,21 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
     # ------------------------------------------------------------------
     # Public: proxy helpers (called from main.py)
 
-    def has_proxy(self) -> bool:
-        """True if at least one proxy stream is currently connected."""
+    def routes_to_proxy(self, device_id: str) -> bool:
+        """True if audio for this satellite goes through a proxy: its own proxy is connected,
+        or a proxy has replaced Core's UDP server."""
+        with self._proxy_sat_lock:
+            owner = self._satellite_proxy.get(device_id)
         with self._proxy_lock:
-            return len(self._proxy_queues) > 0
+            return any(st.serves_udp or (owner and st.instance == owner) for st in self._proxy_streams)
+
+    def _proxy_queues_for(self, device_id: str) -> list[queue.Queue]:
+        """The stream of the proxy that reported the satellite, all streams if that is unknown."""
+        with self._proxy_sat_lock:
+            owner = self._satellite_proxy.get(device_id)
+        with self._proxy_lock:
+            own = [st.q for st in self._proxy_streams if owner and st.instance == owner]
+            return own or [st.q for st in self._proxy_streams]
 
     def _live_room(self, device: str) -> str:
         """Aktuelle Raum-Zuweisung eines Satelliten aus der DB (#519). Der bei der Registrierung
@@ -489,7 +522,7 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
         return {dev: {**info, "room": self._live_room(dev)} for dev, info in known.items()}
 
     def push_audio_to_proxy(self, device_id: str, pcm: bytes, sample_rate: int):
-        """Push a single PlayAudioCommand (full PCM, is_last=True) to all connected proxy streams."""
+        """Push a single PlayAudioCommand (full PCM, is_last=True) to the satellite's proxy."""
         cmd = pb.ProxyCommand(
             play_audio=pb.PlayAudioCommand(
                 device_id=device_id,
@@ -498,9 +531,8 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
                 is_last=True,
             )
         )
-        with self._proxy_lock:
-            for q in list(self._proxy_queues):
-                q.put(cmd)
+        for q in self._proxy_queues_for(device_id):
+            q.put(cmd)
 
     def stream_audio_to_proxy(self, target: str, pcm: bytes, sample_rate: int,
                                chunk_size: int = 4800):
@@ -514,8 +546,7 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
         if not pcm:
             return
         proxy_device_id = target
-        with self._proxy_lock:
-            queues = list(self._proxy_queues)
+        queues = self._proxy_queues_for(target)
         if not queues:
             return
         offset = 0
@@ -1302,37 +1333,37 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
         """
         Bidirectional stream: proxy → heartbeats, Hannah → ProxyCommand.
 
-        On first connection Hannah disables its UDP server.
-        On last disconnection Hannah re-enables it.
+        A proxy whose heartbeat carries a UDP address replaces Hannah's UDP server: it is
+        disabled while at least one such proxy is connected. A proxy without a UDP address
+        leaves UDP server and discovery alone.
         """
-        q: queue.Queue = queue.Queue()
+        stream = _ProxyStream(_caller_of(context))
+        q = stream.q
         with self._proxy_lock:
-            self._proxy_queues.append(q)
-            is_first = len(self._proxy_queues) == 1
-            # A proxy reconnected within the grace period — cancel the pending
-            # UDP/discovery revert so it never fires.
-            if self._proxy_revert_timer is not None:
-                self._proxy_revert_timer.cancel()
-                self._proxy_revert_timer = None
-
-        if is_first:
-            log.info("[grpc] Erster Proxy verbunden — UDP-Server wird deaktiviert")
-            self._disable_udp()
-
-        # Send initial ACK
-        yield pb.ProxyCommand(
-            ack=pb.ProxyAck(udp_disabled=True, message="UDP-Server gestoppt")
-        )
+            self._proxy_streams.append(stream)
+            # The same instance reconnected within the grace period: keep its satellites
+            timer = self._proxy_gone_timers.pop(stream.instance, None)
+            if timer is not None:
+                timer.cancel()
 
         proxy_id = "unknown"
 
         def _drain():
             nonlocal proxy_id
             discovery_published = False
+            acknowledged = False
             try:
                 for hb in request_iterator:
                     proxy_id = hb.proxy_id
                     log.debug(f"[grpc] Heartbeat von Proxy '{proxy_id}'")
+                    if hb.udp_host and hb.udp_port and not stream.serves_udp:
+                        self._proxy_takes_over_udp(stream)
+                    if not acknowledged:
+                        q.put(pb.ProxyCommand(ack=pb.ProxyAck(
+                            udp_disabled=stream.serves_udp,
+                            message="UDP-Server gestoppt" if stream.serves_udp else "UDP-Server unverändert",
+                        )))
+                        acknowledged = True
                     # Der Proxy leitet keine Einzel-Heartbeats pro Satellit weiter (nur
                     # einen Stream-Heartbeat für die ganze Verbindung) — bei jedem davon
                     # last_seen für alle aktuell bekannten Proxy-Satelliten mitziehen,
@@ -1369,22 +1400,80 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
                 yield cmd
         finally:
             drain_thread.join(timeout=2)
-            with self._proxy_lock:
-                if q in self._proxy_queues:
-                    self._proxy_queues.remove(q)
-                no_more = len(self._proxy_queues) == 0
-                if no_more:
-                    self._proxy_revert_timer = threading.Timer(
-                        _PROXY_REVERT_GRACE_SECONDS, self._revert_proxy_state
-                    )
-                    self._proxy_revert_timer.daemon = True
-                    self._proxy_revert_timer.start()
-            if no_more:
-                log.info(
-                    f"[grpc] Kein Proxy mehr verbunden — UDP-Server + Discovery werden in "
-                    f"{_PROXY_REVERT_GRACE_SECONDS}s wiederhergestellt, falls kein Proxy zurückkehrt"
-                )
+            self._proxy_stream_closed(stream)
             log.info(f"[grpc] Proxy '{proxy_id}' getrennt")
+
+    def _proxy_takes_over_udp(self, stream: _ProxyStream):
+        with self._proxy_lock:
+            if stream not in self._proxy_streams:
+                return
+            is_first = not any(st.serves_udp for st in self._proxy_streams)
+            stream.serves_udp = True
+            # A proxy reconnected within the grace period — cancel the pending
+            # UDP/discovery revert so it never fires.
+            if self._proxy_revert_timer is not None:
+                self._proxy_revert_timer.cancel()
+                self._proxy_revert_timer = None
+        if is_first:
+            log.info("[grpc] Erster Proxy mit UDP verbunden — UDP-Server wird deaktiviert")
+            self._disable_udp()
+
+    def _proxy_stream_closed(self, stream: _ProxyStream):
+        with self._proxy_lock:
+            if stream not in self._proxy_streams:
+                return
+            self._proxy_streams.remove(stream)
+            revert = stream.serves_udp and not any(st.serves_udp for st in self._proxy_streams)
+            if revert:
+                self._proxy_revert_timer = threading.Timer(
+                    _PROXY_REVERT_GRACE_SECONDS, self._revert_proxy_state
+                )
+                self._proxy_revert_timer.daemon = True
+                self._proxy_revert_timer.start()
+            if stream.instance and not any(st.instance == stream.instance for st in self._proxy_streams):
+                timer = threading.Timer(
+                    _PROXY_REVERT_GRACE_SECONDS, self._drop_orphaned_satellites, args=(stream.instance,)
+                )
+                timer.daemon = True
+                self._proxy_gone_timers[stream.instance] = timer
+                timer.start()
+        if revert:
+            log.info(
+                f"[grpc] Kein Proxy mit UDP mehr verbunden — UDP-Server + Discovery werden in "
+                f"{_PROXY_REVERT_GRACE_SECONDS}s wiederhergestellt, falls kein Proxy zurückkehrt"
+            )
+
+    def _remove_orphaned_satellites(self, instance: Optional[str] = None) -> list[str]:
+        """Forgets the satellites whose proxy is no longer connected, optionally only those of
+        one instance. Satellites of a proxy without caller metadata have no known owner and are
+        only dropped once no proxy at all is connected."""
+        with self._proxy_lock:
+            connected = {st.instance for st in self._proxy_streams}
+            any_stream = bool(self._proxy_streams)
+        with self._proxy_sat_lock:
+            gone = []
+            for device in set(self._proxy_satellites) | set(self._satellite_proxy):
+                owner = self._satellite_proxy.get(device)
+                if instance is not None and owner != instance:
+                    continue
+                if owner in connected if owner else any_stream:
+                    continue
+                self._proxy_satellites.pop(device, None)
+                self._satellite_proxy.pop(device, None)
+                gone.append(device)
+        return gone
+
+    def _drop_orphaned_satellites(self, instance: str):
+        """Fired after the grace period once a proxy instance has not come back."""
+        with self._proxy_lock:
+            self._proxy_gone_timers.pop(instance, None)
+        gone = self._remove_orphaned_satellites(instance)
+        if not gone:
+            return
+        log.info(f"[grpc] Proxy kam nicht zurück, Satelliten offline: {', '.join(sorted(gone))}")
+        if self._on_satellite_change:
+            self._on_satellite_change(self.proxy_satellites())
+        self._push_satellite_states()
 
     def _push_satellite_states(self):
         """Pushes the actual state of every known satellite to the adapter (#422): online for
@@ -1428,10 +1517,10 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
                 )
 
     def _revert_proxy_state(self):
-        """Fired after the grace period once no proxy has reconnected — restores
+        """Fired after the grace period once no proxy with UDP has reconnected — restores
         Hannah's own UDP server + MQTT discovery (#140)."""
         with self._proxy_lock:
-            still_none = len(self._proxy_queues) == 0
+            still_none = not any(st.serves_udp for st in self._proxy_streams)
             self._proxy_revert_timer = None
         if not still_none:
             return
@@ -1439,11 +1528,26 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
         self._enable_udp()
         self._on_proxy_discovery(None, 0)  # None → Restore Hannah's own address
         if self._on_satellite_change:
-            with self._proxy_sat_lock:
-                self._proxy_satellites.clear()
+            self._remove_orphaned_satellites()
             threading.Thread(
-                target=self._on_satellite_change, args=({},), daemon=True
+                target=self._on_satellite_change, args=(self.proxy_satellites(),), daemon=True
             ).start()
+
+    def _claim_satellite(self, device: str, context):
+        """Remembers which proxy instance reported the satellite."""
+        caller = _caller_of(context)
+        instance = caller.instance_id if caller else ""
+        with self._proxy_sat_lock:
+            previous = self._satellite_proxy.get(device)
+            if instance:
+                self._satellite_proxy[device] = instance
+            else:
+                self._satellite_proxy.pop(device, None)
+        if instance and instance != previous:
+            log.info(
+                f"[grpc] Satellit '{device}' läuft über {caller.component} {caller.version}"
+                f" (Host {caller.host or '?'}, Instanz {instance[:8]})"
+            )
 
     def SubmitSatelliteAudio(self, request, context):
         if self._handle_satellite_audio is None:
@@ -1451,6 +1555,8 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
             context.set_details("handle_satellite_audio not configured")
             return pb.SubmitSatelliteAudioResponse()
 
+        if request.device_id:
+            self._claim_satellite(request.device_id, context)
         with self._proxy_sat_lock:
             known = self._proxy_satellites.get(request.device_id)
         room_id = self._live_room(request.device_id)
@@ -1524,6 +1630,7 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
                 else:
                     log.warning("Satellite %s: seed not found, proceeding without pairing", device)
 
+        self._claim_satellite(device, _context)
         room_id = self._resolve_satellite_room(device) or ""
         if not room_id:
             log.warning(f"[grpc] Satellit '{device}' hat keinen Raum in RoomManager — nicht an Adapter weitergeleitet")
@@ -1541,8 +1648,15 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
     def NotifySatelliteGone(self, request, _context):
         """Proxy meldet: Satellit hat sich abgemeldet."""
         device = request.device_id
+        caller = _caller_of(_context)
+        instance = caller.instance_id if caller else ""
         with self._proxy_sat_lock:
+            owner = self._satellite_proxy.get(device)
+            if owner and instance and owner != instance:
+                log.info(f"[grpc] Abmeldung von '{device}' ignoriert: läuft inzwischen über einen anderen Proxy")
+                return pb.StatusResponse(ok=True, message="ignored")
             self._proxy_satellites.pop(device, None)
+            self._satellite_proxy.pop(device, None)
         snapshot = self.proxy_satellites()
         log.info(f"[grpc] Satellit abgemeldet via Proxy: '{device}'")
         if self._on_satellite_change:
