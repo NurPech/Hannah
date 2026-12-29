@@ -66,6 +66,9 @@ void hannah_net_set_hw_mute_callback(hannah_net_hw_mute_cb_t cb);
 typedef void (*hannah_net_volume_cb_t)(int volume);
 void hannah_net_set_volume_callback(hannah_net_volume_cb_t cb);
 
+/* hannah/satellite/<device>/ptt_pressed: die PTT-Taste wurde gedrückt (#594). Blockiert nicht. */
+void hannah_net_publish_ptt_pressed(void);
+
 /* Publiziert den aktuellen Volume-Level auf hannah/satellite/<device>/volume/state. */
 void hannah_net_publish_volume(int vol);
 

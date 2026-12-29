@@ -139,6 +139,12 @@ DEFAULT_VERSION_CHECK_SETTINGS: dict = {
     "notify_after_h": 24,
 }
 
+# Klingeln von Weckern und Timern (#597): nach so vielen Sekunden hört es von selbst auf. 0 = nie.
+DEFAULT_RINGING_SETTINGS: dict = {
+    "alarm_timeout_s": 600,
+    "timer_timeout_s": 120,
+}
+
 # Stimme je TTS-Backend (#582). Leer = es gilt die Konfiguration (tts.model).
 DEFAULT_TTS_SETTINGS: dict = {
     "voices": {"piper": ""},
@@ -228,6 +234,10 @@ class SettingsManager:
         if not self.get_settings_dict("version_check"):
             cat = self.ensure_category("version_check")
             for name, value in DEFAULT_VERSION_CHECK_SETTINGS.items():
+                self.create_setting(cat, name, value)
+        if not self.get_settings_dict("ringing"):
+            cat = self.ensure_category("ringing")
+            for name, value in DEFAULT_RINGING_SETTINGS.items():
                 self.create_setting(cat, name, value)
         if not self.get_settings_dict("tts"):
             cat = self.ensure_category("tts")

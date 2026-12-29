@@ -61,7 +61,7 @@ from hannah.tool_agent import ToolAgent
 from hannah.memory import LongTermMemory
 from hannah.room_manager import RoomManager
 from hannah.satellite_manager import SatelliteManager
-from hannah.settings_manager import SettingsManager
+from hannah.settings_manager import DEFAULT_RINGING_SETTINGS, SettingsManager
 from hannah.version_check import VersionChecker
 from hannah.weather import WeatherCache
 from hannah.trigger_engine import TriggerEngine
@@ -1699,7 +1699,26 @@ def main():
         is_captured_fn=lambda d: grpc_servicer.is_captured(d),
         reset_playback_done_fn=mqtt_handler.reset_playback_done,
         wait_playback_done_fn=mqtt_handler.wait_for_playback_done,
+        ring_timeout_fn=lambda: _ringing_timeout("alarm_timeout_s"),
     )
+
+    def _ringing_timeout(name: str) -> float:
+        value = settings_manager.get_settings_dict("ringing").get(name)
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            return float(DEFAULT_RINGING_SETTINGS[name])
+
+    # PTT an einem klingelnden Satelliten beendet das Klingeln (#595). Die Aufnahme,
+    # die derselbe Tastendruck startet, ist dann meist leer und bleibt unbeantwortet.
+    _ptt_dismissed: dict[str, float] = {}
+
+    def _on_ptt_pressed(device: str) -> None:
+        if alarm_manager.stop_ringing(device):
+            _ptt_dismissed[device] = time.monotonic()
+
+    mqtt_handler.set_ptt_pressed_handler(_on_ptt_pressed)
+
     ask_chime = AskChime(
         play_asset_fn=mqtt_handler.publish_play_asset,
         reset_playback_done_fn=mqtt_handler.reset_playback_done,
@@ -2170,6 +2189,8 @@ def main():
             return "", "Ich konnte dich leider nicht verstehen.", "Unknown", b"", 0
 
         if not transcript:
+            if time.monotonic() - _ptt_dismissed.pop(device, float("-inf")) < 15:
+                return "", "", "Unknown", b"", 0  # PTT hat nur das Klingeln beendet (#595)
             return "", "Ich konnte dich leider nicht verstehen.", "Unknown", b"", 0
 
         log.info(f"[{device}] Satellit-Transkript: {transcript!r}"
@@ -2379,43 +2400,29 @@ def main():
             return
 
         room = metadata.get("room", "all")
-        candidates = [d for d in _resolve_targets(room) if not _device_dnd.get(d)]
-        targets = [d for d in candidates if not mqtt_handler.is_busy(d)]
-        for d in candidates:
-            if d not in targets:
-                log.info(f"[timer] Timer-Ansage → {d} verworfen (Satellit spielt bereits etwas ab).")
+        targets = [d for d in _resolve_targets(room) if not _device_dnd.get(d)]
         if not targets:
             return
 
         # TTS vorab synthetisieren damit Jingle + TTS nahtlos aufeinanderfolgen
+        text = f"Dein Timer ist abgelaufen: {label}."
         tts_pcm: Optional[tuple] = None
         if tts.enabled:
-            result = tts.synthesize(f"Dein Timer ist abgelaufen: {label}.")
+            result = tts.synthesize(text)
             if result:
                 tts_pcm = _resample_to_16k(*result)
 
-        # Jingle + TTS bilden eine zusammenhängende Ansage (#304) — Busy-Flag für die
-        # gesamte Dauer gesetzt, nicht nur pro Einzel-Send.
-        for device in targets:
-            mqtt_handler.mark_busy(device)
-            mqtt_handler.reset_playback_done(device)
-        for device in targets:
-            mqtt_handler.publish_play_asset(device, "timer_jingle")
-        for device in targets:
-            if not mqtt_handler.wait_for_playback_done(device, timeout=3.0):
-                log.warning(f"[timer] Kein playback_done von '{device}' erhalten (alte Firmware?) — Fallback-Sleep")
-                time.sleep(1.1)
-            mqtt_handler.reset_playback_done(device)
-
-        if tts_pcm:
+        def _announce_label(device: str) -> None:
             pcm, rate = tts_pcm
-            for device in targets:
-                _send_audio(device, pcm, rate)
-                threading.Thread(target=_release_busy_after_playback, args=(device, pcm, rate),
-                                  daemon=True, name="playback-busy-release").start()
-        else:
-            for device in targets:
-                mqtt_handler.clear_busy(device)
+            mqtt_handler.reset_playback_done(device)
+            _send_audio(device, pcm, rate, label="[timer] ")
+            mqtt_handler.wait_for_playback_done(device, timeout=_pcm_duration_s(pcm, rate) + _PLAYBACK_SAFETY_MARGIN_S)
+
+        # Klingelt wie ein Wecker bis Stopp, PTT oder Timeout (#596)
+        alarm_manager.start_ringing(
+            targets, "timer_jingle", text, _ringing_timeout("timer_timeout_s"),
+            intro=_announce_label if tts_pcm else None,
+        )
 
     def _on_timer_list(timers: list) -> None:
         trigger_engine.reconcile_timers(timers)

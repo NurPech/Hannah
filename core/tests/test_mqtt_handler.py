@@ -236,6 +236,25 @@ class TestLedBrightness:
         assert "hannah/satellite/+/led_brightness/state" in topics
 
 
+class TestPttPressed:
+    """#595: der Satellit meldet einen Druck auf die PTT-Taste."""
+
+    def _press(self, retain: bool) -> list:
+        handler = MQTTHandler({}, {})
+        pressed = []
+        handler.set_ptt_pressed_handler(pressed.append)
+        handler._on_message(None, None, SimpleNamespace(
+            topic="hannah/satellite/wz-sat/ptt_pressed", payload=b"{}", retain=retain,
+        ))
+        return pressed
+
+    def test_dispatches_a_live_press(self):
+        assert self._press(retain=False) == ["wz-sat"]
+
+    def test_ignores_a_retained_message(self):
+        assert self._press(retain=True) == []
+
+
 class TestPlaybackBusy:
     """#304 — Busy-Flag pro Satellit, unabhängig vom playback_done-Ack, damit
     überlappende TTS/Announcement-Sends auf denselben Satelliten verworfen statt

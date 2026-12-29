@@ -350,6 +350,75 @@ class TestPlayResultFallback:
         assert played == [(sat, "alarm_ring"), (sat, "alarm_ring")]
 
 
+class TestRingingTimers:
+    """#596/#597: Timer klingeln wie Wecker, auf mehreren Satelliten gemeinsam, mit Timeout."""
+
+    def test_stop_on_one_satellite_stops_the_group(self, db, manager):
+        sat_a = _create_satellite(db, "sat-a")
+        sat_b = _create_satellite(db, "sat-b")
+
+        manager.start_ringing([sat_a, sat_b], "timer_jingle", "Timer!", 120)
+
+        assert manager.played == [(sat_a, "timer_jingle"), (sat_b, "timer_jingle")]
+        assert manager.stop_ringing(sat_b) is True
+        assert manager.ringing_devices() == []
+
+    def test_nack_announces_the_timer_text(self, db, manager):
+        sat = _create_satellite(db)
+        manager.start_ringing([sat], "timer_jingle", "Timer!", 120)
+
+        manager.on_play_result(sat, "timer_jingle", ok=False)
+        manager._ringing_cycle(sat)
+
+        assert manager.announced == [(sat, "Timer!")]
+
+    def test_alarm_takes_over_a_ringing_timer(self, db, manager):
+        sat = _create_satellite(db)
+        manager.start_ringing([sat], "timer_jingle", "Timer!", 120)
+
+        manager._start_ringing(sat)  # Wecker ohne Timeout in der Fixture
+        manager._ringing_cycle(sat)
+
+        assert manager.played[-1] == (sat, "alarm_ring")
+
+    def test_timeout_ends_ringing_and_restores_volume(self, db, manager):
+        sat = _create_satellite(db)
+        manager.start_ringing([sat], "timer_jingle", "Timer!", 120)
+
+        assert manager._end_if_timed_out(sat) is False
+        manager._ring_info[sat]["deadline"] = 0
+        assert manager._end_if_timed_out(sat) is True
+
+        assert manager.is_ringing(sat) is False
+        assert manager.volumes[-1] == (sat, 50)
+
+    def test_intro_runs_once_after_the_first_round(self, db):
+        played, intros = [], []
+        done = threading.Event()
+
+        def _play(device, asset):
+            played.append(asset)
+            if len(played) == 3:
+                mgr.stop_ringing(device)
+                done.set()
+
+        mgr = AlarmManager(
+            db=db,
+            on_fire=lambda record: None,
+            play_asset_fn=_play,
+            set_volume_fn=lambda device, level: None,
+            get_volume_fn=lambda device: 50,
+            reset_playback_done_fn=lambda device: None,
+            wait_playback_done_fn=lambda device, timeout: True,
+        )
+        sat = _create_satellite(db)
+
+        mgr.start_ringing([sat], "timer_jingle", "Timer!", 120, intro=intros.append)
+
+        assert done.wait(2)
+        assert intros == [sat]
+
+
 class TestCapturePause:
     """#308 — ein Satellit im Wakeword-Sampling-Capture-Modus gilt als nicht
     betriebsbereit: der Ring-Loop pausiert dort (statt die Aufnahme mit Alarm-

@@ -7,6 +7,7 @@ from hannah.settings_manager import (
     DEFAULT_AUTOMATION_WORDS,
     DEFAULT_NLU_SETTINGS,
     DEFAULT_PRESENCE_SETTINGS,
+    DEFAULT_RINGING_SETTINGS,
     DEFAULT_SYSLOG_SETTINGS,
     DEFAULT_VERSION_CHECK_SETTINGS,
     DEFAULT_VOICE_ENROLLMENT_SETTINGS,
@@ -173,11 +174,12 @@ class TestSeedDefaults:
         assert manager.get_settings_dict("presence") == DEFAULT_PRESENCE_SETTINGS
         assert manager.get_settings_dict("syslog") == DEFAULT_SYSLOG_SETTINGS
         assert manager.get_settings_dict("version_check") == DEFAULT_VERSION_CHECK_SETTINGS
+        assert manager.get_settings_dict("ringing") == DEFAULT_RINGING_SETTINGS
         # + llm.system_prompt und tts.voices
         assert len(manager.get_settings()) == (
             len(DEFAULT_NLU_SETTINGS) + len(DEFAULT_AUTOMATION_WORDS)
             + len(DEFAULT_VOICE_ENROLLMENT_SETTINGS) + len(DEFAULT_PRESENCE_SETTINGS)
-            + len(DEFAULT_SYSLOG_SETTINGS) + len(DEFAULT_VERSION_CHECK_SETTINGS) + 2
+            + len(DEFAULT_SYSLOG_SETTINGS) + len(DEFAULT_VERSION_CHECK_SETTINGS) + len(DEFAULT_RINGING_SETTINGS) + 2
         )
 
 

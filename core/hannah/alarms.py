@@ -50,6 +50,7 @@ class AlarmManager:
         volume_high: int = 80,
         cycle_seconds: float = 4.0,
         fallback_text: str = "Wecker! Wecker!",
+        ring_timeout_fn: Optional[Callable[[], float]] = None,
     ):
         """
         db: liefert eine pyorm.Database, z.B. hannah.utils.db.get_db.
@@ -72,6 +73,8 @@ class AlarmManager:
             endet), statt die Aufnahme mit Alarm-Audio zu kontaminieren (#308). Bewusst
             unabhängig von DND — ein Wecker soll trotz DND klingeln, s. #307. None = nie
             pausieren (alter Zustand, z.B. für Tests ohne Capture-Wiring).
+        ring_timeout_fn: Sekunden, nach denen ein Wecker von selbst aufhört zu
+            klingeln (#597), bei jedem Start neu gelesen. None oder 0 = nie.
         """
         self._db = db
         self._on_fire = on_fire
@@ -87,6 +90,7 @@ class AlarmManager:
         self._volume_high = volume_high
         self._cycle_seconds = cycle_seconds
         self._fallback_text = fallback_text
+        self._ring_timeout_fn = ring_timeout_fn or (lambda: 0)
 
         self._timers: dict[int, threading.Timer] = {}
         self._lock = threading.Lock()
@@ -95,6 +99,9 @@ class AlarmManager:
         self._ring_high: dict[str, bool] = {}
         self._pre_ring_volume: dict[str, int] = {}
         self._asset_broken: dict[str, bool] = {}
+        # Womit und wie lange ein Satellit klingelt: asset_id, fallback_text, deadline,
+        # group (Satelliten, die gemeinsam gestoppt werden) und intro (einmalige Ansage).
+        self._ring_info: dict[str, dict] = {}
         self._ringing_lock = threading.Lock()
 
         self._load_and_reschedule_all()
@@ -255,13 +262,53 @@ class AlarmManager:
     # ------------------------------------------------------------------
     # Ringen ("klingelt gerade", per StopIntent abbrechbar — #4)
 
-    def _start_ringing(self, satellite_id: str) -> None:
+    def start_ringing(
+        self,
+        satellite_ids: list[str],
+        asset_id: str,
+        fallback_text: str,
+        timeout_seconds: float,
+        intro: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """Lässt mehrere Satelliten wie einen Wecker klingeln (#596, Timer). Ein Stopp
+        an einem davon beendet das Klingeln auf allen. intro(satellite_id) wird pro
+        Satellit einmal nach der ersten Runde aufgerufen und blockiert, bis die
+        Ansage durch ist."""
+        group = tuple(satellite_ids)
+        for satellite_id in group:
+            self._start_ringing(satellite_id, asset_id, fallback_text, timeout_seconds, group, intro)
+
+    def _start_ringing(
+        self,
+        satellite_id: str,
+        asset_id: Optional[str] = None,
+        fallback_text: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
+        group: Optional[tuple] = None,
+        intro: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        """Ohne Angaben klingelt der Wecker."""
+        if timeout_seconds is None:
+            timeout_seconds = self._ring_timeout_fn()
+        info = {
+            "asset_id": asset_id or self._asset_id,
+            "fallback_text": fallback_text or self._fallback_text,
+            "deadline": time.monotonic() + timeout_seconds if timeout_seconds else float("inf"),
+            "group": group or (satellite_id,),
+            "intro": intro,
+        }
         with self._ringing_lock:
             if satellite_id in self._ringing:
-                return  # schon am Klingeln (z.B. zwei Alarme kurz hintereinander auf demselben Satelliten)
+                # Schon am Klingeln: wer länger klingeln darf, übernimmt, sonst würde
+                # z.B. ein Wecker mit dem Timeout eines Timers mit enden.
+                if info["deadline"] > self._ring_info[satellite_id]["deadline"]:
+                    self._ring_info[satellite_id] = info
+                    self._asset_broken[satellite_id] = False
+                return
             self._pre_ring_volume[satellite_id] = self._get_volume_fn(satellite_id)
             self._ring_high[satellite_id] = False
             self._asset_broken[satellite_id] = False
+            self._ring_info[satellite_id] = info
             self._ringing[satellite_id] = None  # Platzhalter, verhindert Re-Entry vor dem ersten Zyklus
         self._ringing_cycle(satellite_id)  # erste Runde synchron, wie bisher
         t = threading.Thread(target=self._ringing_loop, args=(satellite_id,), daemon=True)
@@ -290,7 +337,25 @@ class AlarmManager:
             with self._ringing_lock:
                 if satellite_id not in self._ringing:
                     return  # während des Wartens gestoppt
+                info = self._ring_info[satellite_id]
+                intro, info["intro"] = info["intro"], None
+            if intro and not self._is_captured_fn(satellite_id):
+                try:
+                    intro(satellite_id)
+                except Exception as e:
+                    log.warning(f"[alarm] Ansage auf '{satellite_id}' fehlgeschlagen: {e}")
+            if self._end_if_timed_out(satellite_id):
+                return
             self._ringing_cycle(satellite_id)
+
+    def _end_if_timed_out(self, satellite_id: str) -> bool:
+        with self._ringing_lock:
+            info = self._ring_info.get(satellite_id)
+            if info is None or time.monotonic() < info["deadline"]:
+                return False
+        log.info(f"[alarm] Klingeln auf '{satellite_id}' nach Timeout beendet.")
+        self._stop_one(satellite_id)
+        return True
 
     def _ringing_cycle(self, satellite_id: str) -> None:
         if self._is_captured_fn(satellite_id):
@@ -306,12 +371,13 @@ class AlarmManager:
             self._ring_high[satellite_id] = high
             level = self._volume_high if high else self._volume_low
             asset_broken = self._asset_broken.get(satellite_id, False)
+            info = self._ring_info[satellite_id]
         self._set_volume_fn(satellite_id, level)
         if asset_broken and self._announce_fn:
-            self._announce_fn(satellite_id, self._fallback_text)
+            self._announce_fn(satellite_id, info["fallback_text"])
         else:
             self._reset_playback_done_fn(satellite_id)
-            self._play_asset_fn(satellite_id, self._asset_id)
+            self._play_asset_fn(satellite_id, info["asset_id"])
 
     def on_play_result(self, satellite_id: str, asset_id: str, ok: bool) -> None:
         """Reagiert auf das MQTT-Ack/Nack vom Satelliten (hannah_net.c/hannah_asset.c)
@@ -319,15 +385,28 @@ class AlarmManager:
         schaltet der Loop für diesen Satelliten von (kaputtem) Asset-Sound auf eine
         TTS-Ansage um — vorher blieb ein defektes/fehlendes Asset komplett unbemerkt
         und der Wecker klingelte still für immer ins Leere."""
-        if asset_id != self._asset_id or ok:
+        if ok:
             return
         with self._ringing_lock:
             if satellite_id not in self._ringing or self._asset_broken.get(satellite_id):
+                return
+            if asset_id != self._ring_info[satellite_id]["asset_id"]:
                 return
             self._asset_broken[satellite_id] = True
         log.warning(f"[alarm] Weckton '{asset_id}' auf '{satellite_id}' fehlgeschlagen — falle auf TTS-Ansage zurück.")
 
     def stop_ringing(self, satellite_id: str) -> bool:
+        """Beendet das Klingeln auf diesem Satelliten und auf allen, die mit ihm
+        zusammen klingeln (#596)."""
+        with self._ringing_lock:
+            info = self._ring_info.get(satellite_id)
+        if info is None:
+            return False
+        for member in info["group"]:
+            self._stop_one(member)
+        return True
+
+    def _stop_one(self, satellite_id: str) -> bool:
         """Bricht den Klingel-Loop ab und stellt die Lautstärke von vor dem Klingeln
         wieder her. Gibt True zurück wenn tatsächlich etwas gestoppt wurde. Wirkt wie
         bisher erst auf die *nächste* Runde — eine gerade laufende Wiedergabe wird
@@ -337,6 +416,7 @@ class AlarmManager:
             self._ringing.pop(satellite_id, None)
             self._ring_high.pop(satellite_id, None)
             self._asset_broken.pop(satellite_id, None)
+            self._ring_info.pop(satellite_id, None)
             pre_volume = self._pre_ring_volume.pop(satellite_id, None)
         if pre_volume is not None:
             self._set_volume_fn(satellite_id, pre_volume)

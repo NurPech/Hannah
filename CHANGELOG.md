@@ -4,6 +4,17 @@
     ## **WORK IN PROGRESS**
 -->
 
+## 0.112.0 (2026-12-29)
+### Hannah Core
+
+* Added: pressing PTT on a ringing satellite ends the ringing, without saying anything. The wake word alone does not end it. Needs a satellite firmware of this release (Refs #595)
+* Changed: an expired timer now rings like an alarm until it is stopped, instead of playing the jingle once. The label is still announced after the first ring (Refs #596)
+* Changed: alarms and timers stop ringing on their own, alarms after 10 minutes and timers after 2 minutes. Both times can be changed in the WebUI under Settings, `ringing`; 0 means never (Refs #597)
+
+### Satellite Firmware
+
+* Added: pressing PTT stops the sound that is playing (alarm, jingle, announcement) at once and reports the button press to Core. Not yet confirmed on a device (Refs #598)
+
 ## 0.111.2 (2026-12-29)
 ### Hannah Core
 

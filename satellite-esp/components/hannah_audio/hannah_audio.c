@@ -216,6 +216,10 @@ static volatile uint32_t s_ref_tl_end16   = 0;          /* erste noch nicht besc
 static volatile int64_t  s_spk_sent_ts_us = 0;          /* Zeitpunkt des letzten DMA-Deskriptor-Abschlusses */
 #endif
 static volatile bool     s_ptt_active        = false;
+/* Druck auf die PTT-Taste (nicht das virtuelle PTT): bricht die Wiedergabe ab und wird an Core gemeldet (#594) */
+static volatile bool     s_ptt_pressed       = false;
+static volatile bool     s_abort_playback    = false;   /* Rest des abgebrochenen Streams verwerfen */
+static volatile int64_t  s_abort_last_us     = 0;
 /* PTT durchbricht bewusst den Hardware-Mute (#296): nur mic_task selbst
  * schreibt/liest das, kein ISR-Zugriff nötig. Mic-Stromversorgung (GPIO,
  * siehe on_hw_mute()) wird nur für die Dauer des Tastendrucks wieder
@@ -513,7 +517,9 @@ static void IRAM_ATTR mute_isr_handler(void *arg)
 
 static void IRAM_ATTR ptt_isr_handler(void *arg)
 {
-    s_ptt_active = (gpio_get_level(CONFIG_HANNAH_PTT_GPIO) == 0);
+    bool down = (gpio_get_level(CONFIG_HANNAH_PTT_GPIO) == 0);
+    s_ptt_active = down;
+    if (down) s_ptt_pressed = true;
 }
 
 static void IRAM_ATTR vol_up_isr_handler(void *arg)
@@ -1275,6 +1281,28 @@ static void strm_task(void *arg)
 }
 #endif /* CONFIG_HANNAH_WAKEWORD_ENABLED */
 
+/* Laufende Wiedergabe abbrechen (PTT, #594). Liegt der Stream schon komplett im Ringbuffer, wird
+ * sein Ende-Zeichen neu eingereiht, damit playback_done kommt. Sonst verwirft hannah_audio_play()
+ * den Rest, bis das Ende kommt oder 1 s lang nichts mehr. Blockiert nicht nennenswert: wird aus dem
+ * mic_task gerufen, der nie stehen darf (#544). */
+static void abort_playback(void)
+{
+    if (!s_speaking_active || !s_spk_ringbuf) return;
+
+    bool   ended = false;
+    size_t item_size;
+    spk_rb_item_t *item;
+    s_abort_last_us  = esp_timer_get_time();
+    s_abort_playback = true;
+    s_listen_after_tts = false;
+    while ((item = xRingbufferReceive(s_spk_ringbuf, &item_size, 0)) != NULL) {
+        if (item->len == 0) ended = true;
+        vRingbufferReturnItem(s_spk_ringbuf, item);
+    }
+    hannah_audio_stop();
+    if (ended) hannah_audio_play_end();
+}
+
 static void mic_task(void *arg)
 {
     uint8_t  *raw  = malloc(STEP_BYTES_RAW);
@@ -1556,6 +1584,14 @@ static void mic_task(void *arg)
 #endif
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
+        }
+
+        if (s_ptt_pressed) {
+            s_ptt_pressed = false;
+            if (!s_sampling_mode) {
+                abort_playback();
+                hannah_net_publish_ptt_pressed();
+            }
         }
 
         bool muted = hannah_net_is_muted();
@@ -2337,6 +2373,14 @@ void hannah_audio_play(const uint8_t *pcm, size_t len, int sample_rate)
 {
     if (!s_spk_ringbuf || !pcm || len == 0) return;
     if (s_sampling_mode && !s_sampling_hey_hannah) return;
+    if (s_abort_playback) {
+        int64_t now = esp_timer_get_time();
+        if (now - s_abort_last_us < 1000000) {
+            s_abort_last_us = now;
+            return;
+        }
+        s_abort_playback = false;
+    }
     spk_rb_item_t *item;
     if (xRingbufferSendAcquire(s_spk_ringbuf, (void **)&item,
                                 sizeof(spk_rb_item_t) + len,
@@ -2352,6 +2396,7 @@ void hannah_audio_play(const uint8_t *pcm, size_t len, int sample_rate)
 void hannah_audio_play_end(void)
 {
     if (!s_spk_ringbuf) return;
+    s_abort_playback = false;
     spk_rb_item_t *item;
     if (xRingbufferSendAcquire(s_spk_ringbuf, (void **)&item,
                                 sizeof(spk_rb_item_t),

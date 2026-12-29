@@ -42,6 +42,7 @@ class MQTTHandler:
         self._on_mute:   Optional[Callable[[str, bool], None]] = None
         self._on_dnd:    Optional[Callable[[str, bool], None]] = None
         self._on_led_brightness: Optional[Callable[[str, int], None]] = None
+        self._on_ptt_pressed: Optional[Callable[[str], None]] = None
 
         self._on_ota_pending: Optional[Callable[[str, str], None]] = None
         self._on_firmware:    Optional[Callable[[str, str, str, int], None]] = None
@@ -110,6 +111,10 @@ class MQTTHandler:
 
     def set_dnd_handler(self, callback: Callable[[str, bool], None]):
         self._on_dnd = callback
+
+    def set_ptt_pressed_handler(self, callback: Callable[[str], None]):
+        """callback(device) — am Satelliten wurde die PTT-Taste gedrückt (#594/#595)."""
+        self._on_ptt_pressed = callback
 
     def set_led_brightness_handler(self, callback: Callable[[str, int], None]):
         """callback(device, percent) — der Satellit meldet seine LED-Helligkeit auf
@@ -376,7 +381,8 @@ class MQTTHandler:
         client.subscribe(self._topic_sat_mute_state, qos=1)
         client.subscribe(self._topic_sat_dnd, qos=1)
         client.subscribe(self._topic_sat_led_brightness_state, qos=1)
-        log.info("Satellit-Steuerung abonniert: volume/state / mute/state / dnd / led_brightness/state")
+        client.subscribe("hannah/satellite/+/ptt_pressed", qos=1)
+        log.info("Satellit-Steuerung abonniert: volume/state / mute/state / dnd / led_brightness/state / ptt_pressed")
 
         client.subscribe("hannah/satellite/+/ota/pending", qos=1)
         client.subscribe("hannah/satellite/+/firmware", qos=1)
@@ -509,6 +515,12 @@ class MQTTHandler:
                 device = topic[len(prefix):-len("/dnd")]
                 if self._on_dnd:
                     self._on_dnd(device, raw.lower() in ("true", "1", "yes", "on"))
+                return
+            if topic.endswith("/ptt_pressed"):
+                device = topic[len(prefix):-len("/ptt_pressed")]
+                # Ein retained Wert wäre ein alter Tastendruck (etwa von einer MQTT-Bridge).
+                if self._on_ptt_pressed and not msg.retain:
+                    self._on_ptt_pressed(device)
                 return
             if topic.endswith("/led_brightness/state"):
                 device = topic[len(prefix):-len("/led_brightness/state")]

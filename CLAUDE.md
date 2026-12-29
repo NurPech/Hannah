@@ -186,6 +186,7 @@ Kein TLS auf UDP (zu teuer für ESP32, im LAN akzeptabel).
 | `hannah/satellite/{device}/dnd` (+ `/state`) | Do-Not-Disturb |
 | `hannah/satellite/{device}/listen` | Core → Satellit: virtuelles PTT aktivieren (nach TTS-Frage, Issue #18) |
 | `hannah/satellite/{device}/ptt` | Core → Satellit: virtuelles PTT an/aus |
+| `hannah/satellite/{device}/ptt_pressed` | Satellit → Core: die PTT-Taste wurde gedrückt (nicht beim Wake-Word, nicht retained). Core beendet damit ein Klingeln (Wecker/Timer) auf dem Satelliten (#594/#595) |
 | `hannah/satellite/{device}/sampling` | Core → Satellit: Wakeword-Trainingsdaten-Sammelmodus |
 | `hannah/satellite/{device}/play_asset` | Core → Satellit: Sound-Asset abspielen |
 | `hannah/satellite/{device}/ota/pending` / `/ok` | OTA-Update-Anfrage/-Freigabe |

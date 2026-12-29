@@ -1364,6 +1364,17 @@ void hannah_net_set_syslog_target_callback(hannah_net_syslog_target_cb_t cb)
     }
 }
 
+void hannah_net_publish_ptt_pressed(void)
+{
+    if (!s_mqtt_client) return;
+    char topic[128];
+    snprintf(topic, sizeof(topic), "hannah/satellite/%s/ptt_pressed",
+             hannah_config_get()->device_id);
+    /* enqueue statt publish: kommt aus dem mic_task, der nicht auf das Netz warten darf (#544). */
+    if (esp_mqtt_client_enqueue(s_mqtt_client, topic, "{}", 0, 1, 0, true) < 0)
+        ESP_LOGW(TAG, "mqtt_publish fehlgeschlagen: %s", topic);
+}
+
 void hannah_net_publish_volume(int vol)
 {
     char topic[128];
