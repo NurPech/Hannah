@@ -10,6 +10,8 @@
  *   MUTE   — statisches Rot
  *   ERROR  — schnell blinkendes Rot
  *
+ * Läuft ein Timer (#599), zeigen IDLE und NOTIFY stattdessen die Restzeit in Türkis.
+ *
  * Der Animations-Task läuft mit 50 Hz (20ms-Tick).
  * Frame-Counter wird bei jedem State-Wechsel zurückgesetzt.
  */
@@ -72,6 +74,12 @@ static esp_err_t led_open_strip(bool *dma_used)
 #define VOLUME_DISPLAY_FRAMES  (VOLUME_DISPLAY_MS / TICK_MS)
 static volatile int     s_volume_overlay_frames  = 0;
 static volatile uint8_t s_volume_overlay_percent = 0;
+
+/* Restzeit eines Timers (#599). Ende und Fenster werden gemeinsam gelesen und geschrieben,
+ * deshalb der Spinlock (der MQTT-Task setzt, der led_task liest). */
+static portMUX_TYPE s_timer_lock      = portMUX_INITIALIZER_UNLOCKED;
+static int64_t      s_timer_end_us    = 0;
+static int64_t      s_timer_window_us = 0;
 
 /* Globale Helligkeit in Prozent (0..100, Refs #452). Skaliert alle Pixel zentral in put_pixel(),
  * die Animationen rechnen weiter mit ihren festen Werten. Wird im NVS gespeichert, das Schreiben
@@ -198,6 +206,27 @@ static void render_volume(uint8_t percent)
         put_pixel(i, 60, 60, 60);
 }
 
+/* Wie viele LEDs die Restzeit belegt, 0 = nichts zu zeigen (kein Timer oder noch mehr als
+ * das Fenster übrig). Aufgerundet: der Ring ist erst am Ende ganz leer. */
+static int timer_leds(void)
+{
+    portENTER_CRITICAL(&s_timer_lock);
+    const int64_t end    = s_timer_end_us;
+    const int64_t window = s_timer_window_us;
+    portEXIT_CRITICAL(&s_timer_lock);
+
+    const int64_t left = end - esp_timer_get_time();
+    if (window <= 0 || left <= 0 || left > window) return 0;
+    return (int)((left * LED_COUNT + window - 1) / window);
+}
+
+static void render_timer(int lit)
+{
+    set_all(0, 0, 0);
+    for (int i = 0; i < lit && i < LED_COUNT; i++)
+        put_pixel(i, 0, 30, 30);  /* Türkis: kein anderer Zustand benutzt die Farbe */
+}
+
 static void render_error(uint32_t frame)
 {
     /* Schnelles Blinken: 10 Frames an, 10 Frames aus = 0.4s Periode */
@@ -311,7 +340,10 @@ static void led_task(void *arg)
                 last_state = state;
             }
 
-            switch (state) {
+            const int lit = (state == LED_STATE_IDLE || state == LED_STATE_NOTIFY) ? timer_leds() : 0;
+            if (lit > 0) {
+                render_timer(lit);
+            } else switch (state) {
                 case LED_STATE_BOOT:   render_boot(frame);   break;
                 case LED_STATE_IDLE:   render_idle();        break;
                 case LED_STATE_WAKE:   render_wake(frame);   break;
@@ -386,6 +418,15 @@ void hannah_led_show_volume(uint8_t percent)
 {
     s_volume_overlay_percent = percent;
     s_volume_overlay_frames  = VOLUME_DISPLAY_FRAMES;
+}
+
+void hannah_led_set_timer(uint32_t remaining_s, uint32_t window_s)
+{
+    const int64_t end = remaining_s ? esp_timer_get_time() + (int64_t)remaining_s * 1000000 : 0;
+    portENTER_CRITICAL(&s_timer_lock);
+    s_timer_end_us    = end;
+    s_timer_window_us = (int64_t)window_s * 1000000;
+    portEXIT_CRITICAL(&s_timer_lock);
 }
 
 void hannah_led_set_brightness(uint8_t percent)

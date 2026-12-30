@@ -287,6 +287,7 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
         on_timer_fired: Optional[Callable[[str, str, dict], None]] = None,     # (timer_id, label, metadata)
         on_timer_list: Optional[Callable[[list], None]] = None,               # (list[TimerInfo])
         on_timer_connected: Optional[Callable[[], None]] = None,
+        on_timer_cancelled: Optional[Callable[[str], None]] = None,          # (timer_id)
         on_set_capture: Optional[Callable[[str, bool, str], None]] = None,     # (device_id, enabled, sample_type) — set DND + satellite MQTT
         on_trigger_plink: Optional[Callable[[str, float], None]] = None,       # (device_id, record_duration_s)
         on_agent_ask_resident: Optional[Callable[[str, str, str], None]] = None,  # (correlation_id, room, question)
@@ -376,6 +377,7 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
         self._on_timer_fired    = on_timer_fired
         self._on_timer_list     = on_timer_list
         self._on_timer_connected = on_timer_connected
+        self._on_timer_cancelled = on_timer_cancelled
         self._on_set_capture          = on_set_capture or (lambda *_: None)
         self._on_trigger_plink        = on_trigger_plink or (lambda *_: None)
         self._on_agent_ask_resident   = on_agent_ask_resident
@@ -1853,6 +1855,8 @@ class HannahServicer(pb_grpc.HannahServiceServicer):
             if self._timer_queue is None:
                 return False
             self._timer_queue.put(cmd)
+        if self._on_timer_cancelled:
+            self._on_timer_cancelled(timer_id)
         return True
 
     def timer_list_request(self) -> bool:

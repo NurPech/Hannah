@@ -140,9 +140,11 @@ DEFAULT_VERSION_CHECK_SETTINGS: dict = {
 }
 
 # Klingeln von Weckern und Timern (#597): nach so vielen Sekunden hört es von selbst auf. 0 = nie.
+# timer_display_max_s (#599): so viel Restzeit eines Timers zeigt der LED-Ring höchstens, 0 = keine Anzeige.
 DEFAULT_RINGING_SETTINGS: dict = {
     "alarm_timeout_s": 600,
     "timer_timeout_s": 120,
+    "timer_display_max_s": 1800,
 }
 
 # Stimme je TTS-Backend (#582). Leer = es gilt die Konfiguration (tts.model).
@@ -235,10 +237,11 @@ class SettingsManager:
             cat = self.ensure_category("version_check")
             for name, value in DEFAULT_VERSION_CHECK_SETTINGS.items():
                 self.create_setting(cat, name, value)
-        if not self.get_settings_dict("ringing"):
-            cat = self.ensure_category("ringing")
-            for name, value in DEFAULT_RINGING_SETTINGS.items():
-                self.create_setting(cat, name, value)
+        # Fehlende Einzelwerte nachtragen: die Kategorie gibt es auf bestehenden Installationen
+        # schon, create_setting() lässt vorhandene Werte stehen.
+        cat = self.ensure_category("ringing")
+        for name, value in DEFAULT_RINGING_SETTINGS.items():
+            self.create_setting(cat, name, value)
         if not self.get_settings_dict("tts"):
             cat = self.ensure_category("tts")
             for name, value in DEFAULT_TTS_SETTINGS.items():

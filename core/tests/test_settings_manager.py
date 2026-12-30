@@ -283,3 +283,12 @@ class TestCleanupLegacySettings:
         manager.cleanup_legacy_settings()
 
         assert manager.get_category_id("iobroker") is None
+
+
+def test_seed_adds_a_missing_ringing_value_and_keeps_changed_ones(manager):
+    cat_id = manager.ensure_category("ringing")
+    manager.create_setting(cat_id, "alarm_timeout_s", 42)
+
+    manager.seed_defaults()
+
+    assert manager.get_settings_dict("ringing") == {**DEFAULT_RINGING_SETTINGS, "alarm_timeout_s": 42}

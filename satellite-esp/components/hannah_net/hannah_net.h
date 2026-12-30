@@ -149,6 +149,12 @@ void hannah_net_set_play_asset_callback(hannah_net_play_asset_cb_t cb);
 typedef void (*hannah_net_notifications_pending_cb_t)(bool pending);
 void hannah_net_set_notifications_pending_callback(hannah_net_notifications_pending_cb_t cb);
 
+/* Timer-Callback: wird aufgerufen wenn hannah/satellite/<device>/timer empfangen wird
+ * ({"remaining_s": 540, "window_s": 600}, nicht retained, von Core wiederholt — #599).
+ * remaining_s == 0: kein Timer mehr. */
+typedef void (*hannah_net_timer_cb_t)(uint32_t remaining_s, uint32_t window_s);
+void hannah_net_set_timer_callback(hannah_net_timer_cb_t cb);
+
 /* Syslog-Ziel-Callback: wird aufgerufen wenn hannah/syslog empfangen wird (retained, von Core
  * gepflegt — #418). Payload {"host": "...", "port": 5514}; host "" und port 0 heißt: kein Ziel
  * (Core sendet bewusst kein leeres Payload, das löscht die retained Message, was verbundene

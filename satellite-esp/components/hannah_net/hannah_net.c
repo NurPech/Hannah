@@ -117,6 +117,7 @@ static hannah_net_notifications_pending_cb_t s_notifications_pending_cb    = NUL
 static bool                                  s_notifications_pending_cache = false;
 static bool                                  s_notifications_pending_cache_valid = false;
 static hannah_net_syslog_target_cb_t         s_syslog_target_cb          = NULL;
+static hannah_net_timer_cb_t                 s_timer_cb                  = NULL;
 static char                                  s_syslog_target_cache_host[64];
 static uint16_t                              s_syslog_target_cache_port  = 0;
 static bool                                  s_syslog_target_cache_valid = false;
@@ -552,6 +553,9 @@ static void on_mqtt_event(void *handler_arg, esp_event_base_t base,
         snprintf(topic, sizeof(topic), "hannah/satellite/%s/restart",
                  hannah_config_get()->device_id);
         esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
+        snprintf(topic, sizeof(topic), "hannah/satellite/%s/timer",
+                 hannah_config_get()->device_id);
+        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
         break;
     }
 
@@ -632,6 +636,19 @@ static void on_mqtt_event(void *handler_arg, esp_event_base_t base,
             } else {
                 s_notifications_pending_cache = pending;
                 s_notifications_pending_cache_valid = true;
+            }
+
+        } else if (strstr(topic, "/timer")) {
+            /* #599 — nicht retained, Core wiederholt: kein Cache nötig */
+            cJSON *troot = cJSON_ParseWithLength(data, dlen);
+            if (troot) {
+                const cJSON *jr = cJSON_GetObjectItemCaseSensitive(troot, "remaining_s");
+                const cJSON *jw = cJSON_GetObjectItemCaseSensitive(troot, "window_s");
+                if (cJSON_IsNumber(jr) && cJSON_IsNumber(jw) && s_timer_cb
+                    && jr->valuedouble >= 0 && jw->valuedouble >= 0) {
+                    s_timer_cb((uint32_t)jr->valuedouble, (uint32_t)jw->valuedouble);
+                }
+                cJSON_Delete(troot);
             }
 
         } else if (strstr(topic, "/led_pin_test/set")) {
@@ -1342,6 +1359,7 @@ void hannah_net_set_led_brightness_callback(hannah_net_volume_cb_t cb)
         cb(s_led_brightness_cache);
     }
 }
+void hannah_net_set_timer_callback(hannah_net_timer_cb_t cb)               { s_timer_cb         = cb; }
 void hannah_net_set_sampling_callback(hannah_net_sampling_cb_t cb)       { s_sampling_cb      = cb; }
 void hannah_net_set_virtual_ptt_callback(hannah_net_virtual_ptt_cb_t cb)       { s_virtual_ptt_cb        = cb; }
 void hannah_net_set_play_asset_callback(hannah_net_play_asset_cb_t cb)         { s_play_asset_cb         = cb; }

@@ -23,6 +23,11 @@ void hannah_status_led_init(void);
  * siehe hannah_led.c für Details. */
 void hannah_led_show_volume(uint8_t percent);
 
+/* Restzeit eines Timers (#599): solange höchstens window_s verbleiben, zeigt der Ring im
+ * IDLE- und NOTIFY-Zustand einen kürzer werdenden Balken, window_s ist der volle Ring. Zählt
+ * selbst herunter; remaining_s == 0 löscht die Anzeige. */
+void hannah_led_set_timer(uint32_t remaining_s, uint32_t window_s);
+
 /* Globale Helligkeit des Rings in Prozent (0..100, Refs #452). Gilt für alle States und das
  * Lautstärke-Overlay. 0 = Ring in allen Zuständen aus, auch MUTE und ERROR. Der Wert wird
  * verzögert im NVS gespeichert und beim Start wieder geladen. */

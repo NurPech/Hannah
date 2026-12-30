@@ -219,6 +219,12 @@ class MQTTHandler:
         self._client.publish(f"hannah/satellite/{device}/play_asset", payload, qos=1)
         log.info(f"PlayAsset '{asset_id}' → hannah/satellite/{device}/play_asset")
 
+    def publish_timer(self, device: str, remaining_s: int, window_s: int):
+        """Restzeit eines laufenden Timers für den LED-Ring (#599), remaining_s == 0 löscht
+        die Anzeige. Nicht retained: eine alte Restzeit wäre falsch, Core wiederholt sie."""
+        payload = json.dumps({"remaining_s": remaining_s, "window_s": window_s})
+        self._client.publish(f"hannah/satellite/{device}/timer", payload, qos=0)
+
     def publish_notifications_pending(self, device: str, pending: bool):
         """Persistenter Zustand (retain) — solange True, zeigt der Satellit im
         Idle-Zustand ein gedimmtes gelbes LED statt aus (#234)."""

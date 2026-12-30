@@ -4,6 +4,15 @@
     ## **WORK IN PROGRESS**
 -->
 
+## 0.113.0 (2026-12-30)
+### Hannah Core
+
+* Added: the LED ring of the satellites in a timer's room shows the remaining time, at most the last 30 minutes. The maximum can be changed in the WebUI under Settings, `ringing`; 0 switches the display off. Needs a satellite firmware of this release (Refs #599)
+
+### Satellite Firmware
+
+* Added: while a timer runs, the LED ring shows the remaining time in turquoise. A muted satellite stays red. Not yet confirmed on a device (Refs #599)
+
 ## 0.112.0 (2026-12-29)
 ### Hannah Core
 

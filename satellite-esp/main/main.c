@@ -70,6 +70,12 @@ static void on_led_brightness_set(int percent)
     hannah_net_publish_led_brightness(hannah_led_get_brightness());
 }
 
+/* Restzeit eines Timers auf dem Ring (#599) */
+static void on_timer(uint32_t remaining_s, uint32_t window_s)
+{
+    hannah_led_set_timer(remaining_s, window_s);
+}
+
 /* Meldet das Ergebnis eines play_asset-Versuchs an Core zurück (#116) — vorher war
  * play_asset komplett Fire-and-Forget, ein fehlgeschlagenes Play (Asset nicht im
  * Cache, kaputter WAV-Header) blieb rein lokal auf dem Gerät sichtbar (ESP_LOGW). */
@@ -168,6 +174,7 @@ void app_main(void)
      * gecachten Wakeword-Modell-Override aus SPIFFS lesen will (#166).
      * SPIFFS muss dafür schon gemountet sein. */
     hannah_net_set_play_asset_callback(on_play_asset);
+    hannah_net_set_timer_callback(on_timer);
     hannah_asset_set_play_result_callback(on_play_asset_result);
     hannah_asset_init();
     hannah_net_set_registered_callback(on_satellite_registered);

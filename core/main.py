@@ -64,6 +64,7 @@ from hannah.satellite_manager import SatelliteManager
 from hannah.settings_manager import DEFAULT_RINGING_SETTINGS, SettingsManager
 from hannah.version_check import VersionChecker
 from hannah.weather import WeatherCache
+from hannah.timer_display import TimerDisplay
 from hannah.trigger_engine import TriggerEngine
 from hannah.ble_location import BleLocationEngine, BleTag
 from hannah.alarms import AlarmManager, format_duration
@@ -832,11 +833,12 @@ def main():
             timer_id = str(uuid.uuid4())
             fire_at = int(time.time()) + seconds
             room_id = intent.room_id or "all"
-            metadata = {"room": room_id}
+            metadata = {"room": room_id, "total_s": str(seconds)}
             user_id = _resolve_timer_user_id(speaker_user_id, device)
             if user_id:
                 metadata["user_id"] = str(user_id)
-            grpc_servicer.timer_create(timer_id, label, fire_at, metadata)
+            if grpc_servicer.timer_create(timer_id, label, fire_at, metadata):
+                timer_display.add(timer_id, fire_at, seconds, room_id)
             reply = f"Timer für {format_duration(seconds)} gesetzt."
             if intent.label:
                 reply = f"Timer für {format_duration(seconds)} gesetzt: {intent.label}."
@@ -1297,11 +1299,12 @@ def main():
             fire_at = int(time.time()) + seconds
             room_id = intent.room_id or "all"
             source_device = source if source in {**udp_server.registered_devices(), **grpc_servicer.proxy_satellites()} else None
-            metadata = {"room": room_id}
+            metadata = {"room": room_id, "total_s": str(seconds)}
             user_id = _resolve_timer_user_id(speaker_user_id, source_device)
             if user_id:
                 metadata["user_id"] = str(user_id)
-            grpc_servicer.timer_create(timer_id, label, fire_at, metadata)
+            if grpc_servicer.timer_create(timer_id, label, fire_at, metadata):
+                timer_display.add(timer_id, fire_at, seconds, room_id)
             answer = f"Timer für {format_duration(seconds)} gesetzt."
             if intent.label:
                 answer = f"Timer für {format_duration(seconds)} gesetzt: {intent.label}."
@@ -1718,6 +1721,15 @@ def main():
             _ptt_dismissed[device] = time.monotonic()
 
     mqtt_handler.set_ptt_pressed_handler(_on_ptt_pressed)
+
+    # Restzeit laufender Timer auf dem LED-Ring (#599) — auf denselben Satelliten, auf
+    # denen der Timer klingeln würde.
+    timer_display = TimerDisplay(
+        publish_fn=mqtt_handler.publish_timer,
+        targets_fn=lambda room: [d for d in _resolve_targets(room) if not _device_dnd.get(d)],
+        max_seconds_fn=lambda: int(_ringing_timeout("timer_display_max_s")),
+    )
+    timer_display.start()
 
     ask_chime = AskChime(
         play_asset_fn=mqtt_handler.publish_play_asset,
@@ -2399,6 +2411,7 @@ def main():
             trigger_engine.fire_delayed(trigger_id)
             return
 
+        timer_display.remove(timer_id)
         room = metadata.get("room", "all")
         targets = [d for d in _resolve_targets(room) if not _device_dnd.get(d)]
         if not targets:
@@ -2426,6 +2439,7 @@ def main():
 
     def _on_timer_list(timers: list) -> None:
         trigger_engine.reconcile_timers(timers)
+        timer_display.sync(timers)
 
     def _on_timer_connected():
         if _iobroker_ready:
@@ -2619,6 +2633,7 @@ def main():
         on_timer_fired=_on_timer_fired,
         on_timer_list=_on_timer_list,
         on_timer_connected=_on_timer_connected,
+        on_timer_cancelled=lambda timer_id: timer_display.remove(timer_id),
         on_set_capture=_on_set_capture,
         on_trigger_plink=_on_trigger_plink,
         on_agent_ask_resident=_on_agent_ask_resident,
